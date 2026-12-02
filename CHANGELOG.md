@@ -2,7 +2,7 @@
 
 ## 0.2.4 (2026-12-02)
 
-- Security: cross-spawn 7.1.2, where the lock file had 7.0.6: the fix for [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), command injection when a batch file is spawned on Windows. It comes with `@modelcontextprotocol/sdk`; the connectors start no process. The Docker image of this release is built with it, and an npm or npx install of 0.2.4 resolves cross-spawn 7.1.2 or a later 7.x. No connector changed.
+- Security: cross-spawn 7.1.2, where the lock file had 7.0.6: the fix for [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), command injection when a batch file is spawned on Windows. It comes with `@modelcontextprotocol/sdk`; the connectors start no process. An npm or npx install of 0.2.4 resolves cross-spawn 7.1.2 or a later 7.x. No connector changed.
 
 ## 0.2.3 (2026-11-28)
 
