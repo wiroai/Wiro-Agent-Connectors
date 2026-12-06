@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `devto`: the AI disclosure setting also takes `no_ai`. Under it, `create_draft_article` labels a new draft `no_ai` when the call gives no `ai_disclosure_level`, and keeps a level the call gives, so an article an AI wrote or edited is still labeled for it. `update_article` keeps an article's label unless the call gives one, and `api_request` writes articles as without a setting. `some_ai` and `fully_autonomous` work as before. The `ai_disclosure_level` descriptions now ask for the level whenever an AI wrote or edited any of the text.
+
 ## 0.2.5 (2026-12-06)
 
 - `devto`: an optional AI disclosure setting for the connection, `aidisclosure` (`DEVTO_AIDISCLOSURE`). Set to `some_ai` or `fully_autonomous`, it labels every article that `create_draft_article` and `update_article` create or change, whatever level the call gives (a different one is reported in `warnings`), and `api_request` then refuses to create or change articles. Without it, or with `agent`, each article gets its own label as before, and `create_draft_article` still asks for `ai_disclosure_level`. `no_ai` is never a setting.

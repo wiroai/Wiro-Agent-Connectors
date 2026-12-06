@@ -6,7 +6,9 @@
 //   https://dev.to/api/ only. dev.to's API cannot delete articles.
 // - `aidisclosure` (optional): the connection's AI disclosure setting.
 //   `some_ai` or `fully_autonomous` labels every article the tools create or
-//   change; `agent`, or no value, leaves the label to each call.
+//   change. `no_ai` labels a new article no_ai when its call gives no level,
+//   and keeps a level a call gives. `agent`, or no value, leaves the label to
+//   each call.
 
 import { apiTools, defineConnector, jsonSize, ToolFailure, truncate, type ApiToolRequest, type ToolHelpers } from '../../core/index.js';
 
@@ -14,29 +16,40 @@ const DISCLOSURE_LEVELS = ['fully_autonomous', 'some_ai', 'no_ai'] as const;
 type DisclosureLevel = (typeof DISCLOSURE_LEVELS)[number];
 /**
  * The levels the connection's setting may give every article. No AI is never
- * one: an article a person wrote alone is labeled by its own call.
+ * one: the no_ai setting only labels a new article whose call gives no level,
+ * so an article an AI wrote or edited keeps the level its call gives.
  */
-const SETTING_LEVELS: readonly DisclosureLevel[] = ['some_ai', 'fully_autonomous'];
+const FORCED_LEVELS: readonly DisclosureLevel[] = ['some_ai', 'fully_autonomous'];
 const DISCLOSURE_HELP =
   "dev.to's AI disclosure for the article: fully_autonomous when an AI wrote it (even if a person asked for it or approved it), "
   + 'some_ai when a person wrote it and AI helped with drafting, editing, code or translation, no_ai only when a person wrote it with no AI help. '
-  + "When the connection's AI disclosure setting labels every article, the setting is used and this can be left out.";
+  + 'Give it whenever an AI wrote or edited any of the text. '
+  + "When the connection's AI disclosure setting labels every article some_ai or fully_autonomous, the setting is used instead.";
+
+/** The connection's AI disclosure setting, as the write tools apply it. */
+interface DisclosureSetting {
+  /** some_ai or fully_autonomous: every article the tools create or change gets it, whatever a call gives. */
+  forced?: DisclosureLevel;
+  /** no_ai: a new article whose call gives no level gets it. */
+  fallback?: DisclosureLevel;
+}
 
 /**
- * The level the connection's AI disclosure setting gives every article, or
- * undefined when each call chooses (no value, or `agent`).
+ * The connection's AI disclosure setting; empty when each call chooses (no
+ * value, or `agent`).
  */
-function settingLevel(h: ToolHelpers): DisclosureLevel | undefined {
+function disclosureSetting(h: ToolHelpers): DisclosureSetting {
   const value = (h.credentials['aidisclosure'] ?? '').toLowerCase();
-  if (value === '' || value === 'agent') return undefined;
-  const level = SETTING_LEVELS.find((each) => each === value);
-  if (!level) {
+  if (value === '' || value === 'agent') return {};
+  if (value === 'no_ai') return { fallback: 'no_ai' };
+  const forced = FORCED_LEVELS.find((each) => each === value);
+  if (!forced) {
     throw new ToolFailure(
-      "The connection's AI disclosure setting has a value this connector does not take: set it to agent, some_ai or fully_autonomous. "
+      "The connection's AI disclosure setting has a value this connector does not take: set it to agent, no_ai, some_ai or fully_autonomous. "
         + 'Nothing was sent to dev.to.',
     );
   }
-  return level;
+  return { forced };
 }
 
 /** The warning for a level given in a call that the connection's setting replaced. */
@@ -373,15 +386,19 @@ const connector = defineConnector({
             minimum: 1,
             description: 'Post under this dev.to organization (the account must be a member). Its id comes from api_get /api/organizations/<username>.',
           },
-          ai_disclosure_level: { type: 'string', enum: [...DISCLOSURE_LEVELS], description: `${DISCLOSURE_HELP} Required otherwise.` },
+          ai_disclosure_level: {
+            type: 'string',
+            enum: [...DISCLOSURE_LEVELS],
+            description: `${DISCLOSURE_HELP} Left out, the article is marked no_ai when the setting is no_ai; with no setting, it is required.`,
+          },
         },
         required: ['title', 'body_markdown'],
         additionalProperties: false,
       },
       async run(args: ArticleArgs, h) {
         assertNoFrontMatter(args.body_markdown);
-        const setting = settingLevel(h);
-        const level = setting ?? args.ai_disclosure_level;
+        const setting = disclosureSetting(h);
+        const level = setting.forced ?? args.ai_disclosure_level ?? setting.fallback;
         if (!level) {
           throw new ToolFailure(
             "Invalid arguments for create_draft_article: `ai_disclosure_level` is required, since the connection's AI disclosure setting leaves it "
@@ -391,7 +408,7 @@ const connector = defineConnector({
         }
         const article = { ...articleBody(args), ai_disclosure_level: level, published: false };
         const { data } = await saveArticle(h, 'POST', '/api/articles', article);
-        return trimSaved(data, args, replacedLevel(setting, args.ai_disclosure_level));
+        return trimSaved(data, args, replacedLevel(setting.forced, args.ai_disclosure_level));
       },
     },
     {
@@ -409,23 +426,28 @@ const connector = defineConnector({
           id: { type: 'integer', minimum: 1, description: 'The article id, from list_my_articles or create_draft_article.' },
           published: { type: 'boolean', description: 'true to publish, false to turn it back into a draft. Leave out to keep it as it is.' },
           ...ARTICLE_FIELDS,
-          ai_disclosure_level: { type: 'string', enum: [...DISCLOSURE_LEVELS], description: DISCLOSURE_HELP },
+          ai_disclosure_level: {
+            type: 'string',
+            enum: [...DISCLOSURE_LEVELS],
+            description: `${DISCLOSURE_HELP} Left out, the article keeps its level, unless that setting labels it.`,
+          },
         },
         required: ['id'],
         additionalProperties: false,
       },
       async run(args: ArticleArgs & { id: number; published?: boolean }, h) {
         assertNoFrontMatter(args.body_markdown);
-        const setting = settingLevel(h);
+        const setting = disclosureSetting(h);
         const article = articleBody(args);
         if (args.published !== undefined) article['published'] = args.published;
         if (!Object.keys(article).length) {
           throw new ToolFailure('Nothing to change: give published or at least one article field besides id. Nothing was changed.');
         }
-        // The connection's setting labels every article this tool changes, an older one included.
-        if (setting) article['ai_disclosure_level'] = setting;
+        // A forced setting labels every article this tool changes, an older one included. The no_ai setting labels
+        // only new articles: a change keeps the article's level unless the call gives one.
+        if (setting.forced) article['ai_disclosure_level'] = setting.forced;
         const { data } = await saveArticle(h, 'PUT', `/api/articles/${args.id}`, article);
-        return trimSaved(data, args, replacedLevel(setting, args.ai_disclosure_level));
+        return trimSaved(data, args, replacedLevel(setting.forced, args.ai_disclosure_level));
       },
     },
     {
@@ -513,10 +535,11 @@ const connector = defineConnector({
       methods: ['POST', 'PUT', 'DELETE'],
       guard(request, h) {
         if (!isArticleWrite(request)) return;
-        const setting = settingLevel(h);
-        if (setting) {
+        // Under the no_ai setting a raw write states its own level, as with no setting.
+        const { forced } = disclosureSetting(h);
+        if (forced) {
           throw new ToolFailure(
-            `The connection's AI disclosure setting labels every article ${setting}, so articles are created and changed with `
+            `The connection's AI disclosure setting labels every article ${forced}, so articles are created and changed with `
               + 'create_draft_article and update_article, which apply it. Nothing was sent.',
           );
         }
