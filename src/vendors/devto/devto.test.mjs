@@ -460,12 +460,12 @@ test('under the setting, update_article labels every article it changes, a publi
 });
 
 test('a setting this connector does not take is refused before a write is sent, and never repeated back', async () => {
-  for (const aidisclosure of ['no_ai', 'always some AI']) {
+  for (const aidisclosure of ['none', 'always some AI']) {
     const { module, fetch, ctx } = setupWith({ aidisclosure }, () => jsonResponse(200, []));
     for (const [tool, args] of [['create_draft_article', DRAFT], ['update_article', { id: 1, published: true }], ['api_request', { method: 'POST', path: '/api/articles', json: { article: { title: 'x' } } }]]) {
       const { payload, isError } = await callTool(module, tool, args, ctx);
       assert.equal(isError, true, `${aidisclosure}: ${tool}`);
-      assert.match(payload.error, /^The connection's AI disclosure setting has a value this connector does not take: set it to agent, some_ai or fully_autonomous\. Nothing was sent/);
+      assert.match(payload.error, /^The connection's AI disclosure setting has a value this connector does not take: set it to agent, no_ai, some_ai or fully_autonomous\. Nothing was sent/);
       assert.equal(payload.error.includes(aidisclosure), false);
     }
     assert.equal(fetch.calls.length, 0);
@@ -492,4 +492,43 @@ test('under the setting, api_request refuses article writes and leaves the rest 
   const raw = await callTool(open.module, 'api_request', { method: 'PUT', path: '/api/articles/5', json: { article: { title: 'New' } } }, open.ctx);
   assert.equal(raw.isError, false, 'without the setting, article writes go through api_request as before');
   assert.equal(open.fetch.calls.length, 1);
+});
+
+test('under the no_ai setting, a new draft given no level is marked no_ai, and a level given in the call is kept', async () => {
+  const { ai_disclosure_level: _omitted, ...withoutDisclosure } = DRAFT;
+  for (const aidisclosure of ['no_ai', 'No_AI']) {
+    const { module, fetch, ctx } = setupWith({ aidisclosure }, () => jsonResponse(201, created));
+    const plain = await callTool(module, 'create_draft_article', withoutDisclosure, ctx);
+    assert.equal(plain.isError, false, plain.payload.error);
+    assert.equal(fetch.calls[0].json.article.ai_disclosure_level, 'no_ai', aidisclosure);
+    assert.equal(fetch.calls[0].json.article.published, false);
+    assert.equal(plain.payload.warnings, undefined);
+    for (const level of ['fully_autonomous', 'some_ai', 'no_ai']) {
+      const given = await callTool(module, 'create_draft_article', { ...DRAFT, ai_disclosure_level: level }, ctx);
+      assert.equal(given.isError, false, given.payload.error);
+      assert.equal(fetch.calls.at(-1).json.article.ai_disclosure_level, level, `${aidisclosure}: ${level} is kept`);
+      assert.equal(given.payload.warnings, undefined);
+    }
+  }
+});
+
+test('under the no_ai setting, update_article keeps the level unless the call gives one, and api_request writes articles', async () => {
+  const { module, fetch, ctx } = setupWith({ aidisclosure: 'no_ai' }, () => jsonResponse(200, updated));
+  const noSettingWord = (result) => (result.payload.warnings ?? []).some((line) => /AI disclosure setting/.test(line));
+
+  const publish = await callTool(module, 'update_article', { id: 2211234, published: true }, ctx);
+  assert.equal(publish.isError, false, publish.payload.error);
+  assert.deepEqual(fetch.calls[0].json, { article: { published: true } }, 'publishing keeps the level the draft was saved with');
+  assert.equal(noSettingWord(publish), false);
+
+  const given = await callTool(module, 'update_article', { id: 2211234, body_markdown: 'Edited.', ai_disclosure_level: 'some_ai' }, ctx);
+  assert.deepEqual(fetch.calls[1].json, { article: { body_markdown: 'Edited.', ai_disclosure_level: 'some_ai' } });
+  assert.equal(noSettingWord(given), false);
+
+  const nothing = await callTool(module, 'update_article', { id: 5 }, ctx);
+  assert.match(nothing.payload.error, /Nothing to change/);
+
+  const raw = await callTool(module, 'api_request', { method: 'PUT', path: '/api/articles/5', json: { article: { title: 'New', ai_disclosure_level: 'some_ai' } } }, ctx);
+  assert.equal(raw.isError, false, raw.payload.error);
+  assert.equal(fetch.calls.length, 3);
 });
