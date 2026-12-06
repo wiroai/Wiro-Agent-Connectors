@@ -101,7 +101,7 @@ DEVTO_APIKEY=your-key npx -y @wiro-ai/wiro-agent-connectors devto
 | `bluesky` | `BLUESKY_HANDLE`, `BLUESKY_APPPASSWORD` | Your handle (such as `alice.bsky.social`) and an app password from Bluesky → Settings → Privacy and security → App passwords. Never your account password. Accounts hosted by Bluesky only. |
 | `brevo` | `BREVO_APIKEY` | Brevo → your profile menu → SMTP & API → API Keys → Generate a new API key. |
 | `calendarific` | `CALENDARIFIC_APIKEY` | The API key on your [Calendarific](https://calendarific.com) account dashboard (free plan available). |
-| `devto` | `DEVTO_APIKEY` | dev.to → Settings → Extensions → DEV Community API Keys → Generate API Key. |
+| `devto` | `DEVTO_APIKEY`, optional `DEVTO_AIDISCLOSURE` | dev.to → Settings → Extensions → DEV Community API Keys → Generate API Key. `DEVTO_AIDISCLOSURE` set to `some_ai` or `fully_autonomous` gives every article that AI disclosure; without it, each article gets its own. |
 | `facebook-pages` | `FACEBOOK_PAGES_ACCESS_TOKEN` (with `FACEBOOK_PAGES_APPSECRET_PROOF` when your app requires it), or `FACEBOOK_PAGES_SYSTEMUSERTOKEN`, or `FACEBOOK_PAGES_ACCESSTOKEN` (an older setup's Page tokens) | A user token from your own Meta app's sign-in, or a system user token from Meta Business Settings → Users → System users ([step by step](./src/vendors/facebook-pages/README.md)). |
 | `firebase` | `FIREBASE_ACCOUNTS` | The service account key file of a Firebase project (Firebase console → Project settings → Service accounts), or a JSON list of projects with their keys, apps and topics ([step by step](./src/vendors/firebase/README.md)). |
 | `ga4` | `GA4_ACCESS_TOKEN` | An OAuth access token with the scopes `https://www.googleapis.com/auth/analytics.readonly` and `https://www.googleapis.com/auth/analytics.edit`, from your own Google Cloud OAuth client ([step by step](./src/vendors/ga4/README.md)). |
@@ -417,11 +417,11 @@ Every tool carries honest MCP annotations, derived from what it does: a read too
 | --- | --- | --- |
 | `list_my_articles` | read | Your drafts and published articles, newest first, with URLs, edit links, tags, page views, reactions and comments. |
 | `get_article` | read | One article with its Markdown body (one of your drafts, or a published article by id), to read or edit it; a long body comes in parts. |
-| `create_draft_article` | create | Saves an unpublished draft: title, Markdown body, up to 4 tags, cover image, canonical URL, series, organization, and the AI disclosure dev.to asks for. Nothing becomes public. |
-| `update_article` | update | Publishes a draft, turns an article back into a draft, or changes its fields. Only the fields given change. |
+| `create_draft_article` | create | Saves an unpublished draft: title, Markdown body, up to 4 tags, cover image, canonical URL, series, organization, and the AI disclosure dev.to asks for (the connection's setting, when it has one). Nothing becomes public. |
+| `update_article` | update | Publishes a draft, turns an article back into a draft, or changes its fields. Only the fields given change, plus the AI disclosure when the connection has the setting. |
 | `get_analytics` | read | Page views, reactions, comments, new followers and average read time per day over a range, with totals; or lifetime totals. For one article or an organization too. |
 | `api_get` | read | Any other GET of the dev.to API under `/api/`: followers, comments, reading list, an organization's id and more. |
-| `api_request` | write | A POST, PUT or DELETE to the dev.to API under `/api/`. Sent once, never retried. |
+| `api_request` | write | A POST, PUT or DELETE to the dev.to API under `/api/`. Sent once, never retried. With the AI disclosure setting on, it leaves articles to `create_draft_article` and `update_article`. |
 
 ### facebook-pages
 

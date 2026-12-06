@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `devto`: an optional AI disclosure setting for the connection, `aidisclosure` (`DEVTO_AIDISCLOSURE`). Set to `some_ai` or `fully_autonomous`, it labels every article that `create_draft_article` and `update_article` create or change, whatever level the call gives (a different one is reported in `warnings`), and `api_request` then refuses to create or change articles. Without it, or with `agent`, each article gets its own label as before, and `create_draft_article` still asks for `ai_disclosure_level`. `no_ai` is never a setting.
+
 ## 0.2.4 (2026-12-02)
 
 - Security: cross-spawn 7.1.2, where the lock file had 7.0.6: the fix for [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), command injection when a batch file is spawned on Windows. It comes with `@modelcontextprotocol/sdk`; the connectors start no process. An npm or npx install of 0.2.4 resolves cross-spawn 7.1.2 or a later 7.x. No connector changed.

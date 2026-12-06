@@ -9,9 +9,14 @@ const created = fixture(import.meta.url, 'create.json');
 const updated = fixture(import.meta.url, 'update.json');
 
 function setup(handler) {
+  return setupWith({}, handler);
+}
+
+/** A connection with more values than the key, such as its AI disclosure setting. */
+function setupWith(extra, handler) {
   const { module } = loadModuleFor(import.meta.url);
   const fetch = fakeFetch(handler);
-  const { ctx, logs } = makeContext({ credentials, fetch });
+  const { ctx, logs } = makeContext({ credentials: { ...credentials, ...extra }, fetch });
   return { module, fetch, ctx, logs };
 }
 
@@ -272,8 +277,8 @@ test('api_request sends POST, PUT or DELETE once, and an unclear outcome is unkn
 test('the connection needs the apikey credential, and says so before sending anything', async () => {
   const { module } = loadModuleFor(import.meta.url);
   const plain = (value) => JSON.parse(JSON.stringify(value));
-  assert.deepEqual(plain(module.credentials), ['apikey']);
-  assert.deepEqual(plain(module.requiredCredentials), [['apikey']]);
+  assert.deepEqual(plain(module.credentials), ['apikey', 'aidisclosure']);
+  assert.deepEqual(plain(module.requiredCredentials), [['apikey']], 'the AI disclosure setting is optional');
   assert.deepEqual(plain(module.accountPickers), []);
   const fetch = fakeFetch(() => jsonResponse(200, []));
   const { ctx } = makeContext({ credentials: {}, fetch });
@@ -402,4 +407,89 @@ test('a long range is cut under 32 KB and the cursor carries the range to the ne
   const second = await callTool(module, 'get_analytics', { cursor: first.payload.nextCursor }, ctx);
   assert.equal(fetch.calls[1].url, 'https://dev.to/api/analytics/historical?start=2025-01-01&end=2026-02-04');
   assert.equal(second.payload.days[0].date, new Date(Date.UTC(2025, 0, 1) + shown * 86400000).toISOString().slice(0, 10));
+});
+
+test('the connection\'s AI disclosure setting labels a new draft, and wins over a level given in the call', async () => {
+  const saved = { ...created, ai_disclosure_level: 'some_ai', ai_disclosure_label: 'AI-assisted' };
+  const { ai_disclosure_level: _omitted, ...withoutDisclosure } = DRAFT;
+  const { module, fetch, ctx } = setupWith({ aidisclosure: 'some_ai' }, () => jsonResponse(201, saved));
+
+  const plain = await callTool(module, 'create_draft_article', withoutDisclosure, ctx);
+  assert.equal(plain.isError, false, plain.payload.error);
+  assert.equal(fetch.calls[0].json.article.ai_disclosure_level, 'some_ai');
+  assert.equal(fetch.calls[0].json.article.published, false);
+  assert.equal(plain.payload.ai_disclosure_level, 'some_ai');
+  assert.equal(plain.payload.warnings, undefined);
+
+  const same = await callTool(module, 'create_draft_article', { ...DRAFT, ai_disclosure_level: 'some_ai' }, ctx);
+  assert.equal(same.payload.warnings, undefined, 'the same level needs no word');
+
+  const other = await callTool(module, 'create_draft_article', { ...DRAFT, ai_disclosure_level: 'no_ai' }, ctx);
+  assert.equal(fetch.calls[2].json.article.ai_disclosure_level, 'some_ai');
+  assert.equal(other.payload.warnings[0], "The connection's AI disclosure setting labels every article some_ai, so dev.to got some_ai, not the no_ai given.");
+});
+
+test('agent, or no setting, leaves the level to each draft', async () => {
+  const { ai_disclosure_level: _omitted, ...withoutDisclosure } = DRAFT;
+  for (const aidisclosure of ['agent', 'Agent', '']) {
+    const { module, fetch, ctx } = setupWith({ aidisclosure }, () => jsonResponse(201, created));
+    const missing = await callTool(module, 'create_draft_article', withoutDisclosure, ctx);
+    assert.equal(missing.isError, true, aidisclosure);
+    assert.match(missing.payload.error, /`ai_disclosure_level` is required, since the connection's AI disclosure setting leaves it to each article/);
+    assert.equal(fetch.calls.length, 0);
+    const given = await callTool(module, 'create_draft_article', DRAFT, ctx);
+    assert.equal(given.isError, false, given.payload.error);
+    assert.equal(fetch.calls[0].json.article.ai_disclosure_level, 'fully_autonomous');
+    assert.equal(given.payload.warnings, undefined);
+  }
+});
+
+test('under the setting, update_article labels every article it changes, a publish alone included', async () => {
+  const { module, fetch, ctx } = setupWith({ aidisclosure: 'fully_autonomous' }, () => jsonResponse(200, updated));
+  const publish = await callTool(module, 'update_article', { id: 2211234, published: true }, ctx);
+  assert.equal(publish.isError, false, publish.payload.error);
+  assert.deepEqual(fetch.calls[0].json, { article: { published: true, ai_disclosure_level: 'fully_autonomous' } });
+
+  const given = await callTool(module, 'update_article', { id: 2211234, title: 'New', ai_disclosure_level: 'some_ai' }, ctx);
+  assert.deepEqual(fetch.calls[1].json, { article: { title: 'New', ai_disclosure_level: 'fully_autonomous' } });
+  assert.match(given.payload.warnings[0], /labels every article fully_autonomous, so dev\.to got fully_autonomous, not the some_ai given/);
+
+  const nothing = await callTool(module, 'update_article', { id: 5 }, ctx);
+  assert.match(nothing.payload.error, /Nothing to change/);
+  assert.equal(fetch.calls.length, 2, 'the setting alone is no change');
+});
+
+test('a setting this connector does not take is refused before a write is sent, and never repeated back', async () => {
+  for (const aidisclosure of ['no_ai', 'always some AI']) {
+    const { module, fetch, ctx } = setupWith({ aidisclosure }, () => jsonResponse(200, []));
+    for (const [tool, args] of [['create_draft_article', DRAFT], ['update_article', { id: 1, published: true }], ['api_request', { method: 'POST', path: '/api/articles', json: { article: { title: 'x' } } }]]) {
+      const { payload, isError } = await callTool(module, tool, args, ctx);
+      assert.equal(isError, true, `${aidisclosure}: ${tool}`);
+      assert.match(payload.error, /^The connection's AI disclosure setting has a value this connector does not take: set it to agent, some_ai or fully_autonomous\. Nothing was sent/);
+      assert.equal(payload.error.includes(aidisclosure), false);
+    }
+    assert.equal(fetch.calls.length, 0);
+    const read = await callTool(module, 'list_my_articles', {}, ctx);
+    assert.equal(read.isError, false, 'reads do not look at the setting');
+  }
+});
+
+test('under the setting, api_request refuses article writes and leaves the rest of the API alone', async () => {
+  const { module, fetch, ctx } = setupWith({ aidisclosure: 'some_ai' }, () => jsonResponse(200, { result: 'create', category: 'like', id: 99 }));
+  for (const [method, path] of [['POST', '/api/articles'], ['PUT', '/api/articles/5'], ['POST', '/api/articles.json'], ['PUT', '/api/Articles/5/']]) {
+    const { payload, isError } = await callTool(module, 'api_request', { method, path, json: { article: { title: 'New', ai_disclosure_level: 'no_ai' } } }, ctx);
+    assert.equal(isError, true, `${method} ${path}`);
+    assert.match(payload.error, /labels every article some_ai, so articles are created and changed with create_draft_article and update_article, which apply it\. Nothing was sent\./);
+  }
+  assert.equal(fetch.calls.length, 0);
+  const reaction = await callTool(module, 'api_request', { method: 'POST', path: '/api/reactions/toggle', query: { category: 'like', reactable_id: 5, reactable_type: 'Article' } }, ctx);
+  assert.equal(reaction.isError, false, reaction.payload.error);
+  const read = await callTool(module, 'api_get', { path: '/api/articles/5' }, ctx);
+  assert.equal(read.isError, false, read.payload.error);
+  assert.equal(fetch.calls.length, 2);
+
+  const open = setup(() => jsonResponse(200, updated));
+  const raw = await callTool(open.module, 'api_request', { method: 'PUT', path: '/api/articles/5', json: { article: { title: 'New' } } }, open.ctx);
+  assert.equal(raw.isError, false, 'without the setting, article writes go through api_request as before');
+  assert.equal(open.fetch.calls.length, 1);
 });

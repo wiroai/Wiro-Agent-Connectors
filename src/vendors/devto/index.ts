@@ -1,15 +1,57 @@
 // dev.to (DEV Community), through the Forem API v1 (https://developers.forem.com/api/v1).
 //
-// Credential: `apikey`, a DEV Community API key from dev.to Settings ->
-// Extensions -> "DEV Community API Keys". It is sent in the api-key header to
-// https://dev.to/api/ only. dev.to's API cannot delete articles.
+// Credentials:
+// - `apikey`: a DEV Community API key from dev.to Settings -> Extensions ->
+//   "DEV Community API Keys". It is sent in the api-key header to
+//   https://dev.to/api/ only. dev.to's API cannot delete articles.
+// - `aidisclosure` (optional): the connection's AI disclosure setting.
+//   `some_ai` or `fully_autonomous` labels every article the tools create or
+//   change; `agent`, or no value, leaves the label to each call.
 
-import { apiTools, defineConnector, jsonSize, ToolFailure, truncate, type ToolHelpers } from '../../core/index.js';
+import { apiTools, defineConnector, jsonSize, ToolFailure, truncate, type ApiToolRequest, type ToolHelpers } from '../../core/index.js';
 
 const DISCLOSURE_LEVELS = ['fully_autonomous', 'some_ai', 'no_ai'] as const;
+type DisclosureLevel = (typeof DISCLOSURE_LEVELS)[number];
+/**
+ * The levels the connection's setting may give every article. No AI is never
+ * one: an article a person wrote alone is labeled by its own call.
+ */
+const SETTING_LEVELS: readonly DisclosureLevel[] = ['some_ai', 'fully_autonomous'];
 const DISCLOSURE_HELP =
   "dev.to's AI disclosure for the article: fully_autonomous when an AI wrote it (even if a person asked for it or approved it), "
-  + 'some_ai when a person wrote it and AI helped with drafting, editing, code or translation, no_ai only when a person wrote it with no AI help.';
+  + 'some_ai when a person wrote it and AI helped with drafting, editing, code or translation, no_ai only when a person wrote it with no AI help. '
+  + "When the connection's AI disclosure setting labels every article, the setting is used and this can be left out.";
+
+/**
+ * The level the connection's AI disclosure setting gives every article, or
+ * undefined when each call chooses (no value, or `agent`).
+ */
+function settingLevel(h: ToolHelpers): DisclosureLevel | undefined {
+  const value = (h.credentials['aidisclosure'] ?? '').toLowerCase();
+  if (value === '' || value === 'agent') return undefined;
+  const level = SETTING_LEVELS.find((each) => each === value);
+  if (!level) {
+    throw new ToolFailure(
+      "The connection's AI disclosure setting has a value this connector does not take: set it to agent, some_ai or fully_autonomous. "
+        + 'Nothing was sent to dev.to.',
+    );
+  }
+  return level;
+}
+
+/** The warning for a level given in a call that the connection's setting replaced. */
+function replacedLevel(setting: DisclosureLevel | undefined, given: DisclosureLevel | undefined): string[] {
+  if (!setting || !given || given === setting) return [];
+  return [`The connection's AI disclosure setting labels every article ${setting}, so dev.to got ${setting}, not the ${given} given.`];
+}
+
+/** A create (POST /api/articles) or an update (PUT /api/articles/<id>) through api_request. */
+function isArticleWrite(request: ApiToolRequest): boolean {
+  if (request.method !== 'POST' && request.method !== 'PUT') return false;
+  // Read each segment as dev.to's router may: /api/articles.json and /api/articles/ reach the same place.
+  const parts = request.segments.map((segment) => segment.toLowerCase().replace(/\.json$/, '')).filter(Boolean);
+  return parts[0] === 'api' && parts[1] === 'articles' && (parts.length === 2 || (parts.length === 3 && /^\d+$/.test(parts[2] ?? '')));
+}
 
 const TAG_SCHEMA = { type: 'string' as const, pattern: '^[A-Za-z0-9]{1,30}$', description: 'Letters and digits only, up to 30.' };
 const DATE_SCHEMA = { type: 'string' as const, pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
@@ -110,9 +152,9 @@ function trimArticle(article: any): Record<string, unknown> {
   });
 }
 
-/** The fields an agent needs after a create or an update. */
-function trimSaved(article: any, args: ArticleArgs): Record<string, unknown> {
-  const warnings: string[] = Array.isArray(article?.warnings) ? article.warnings.map((item: unknown) => truncate(String(item), 300)) : [];
+/** The fields an agent needs after a create or an update, with the module's own warnings first. */
+function trimSaved(article: any, args: ArticleArgs, notes: string[] = []): Record<string, unknown> {
+  const warnings: string[] = [...notes, ...(Array.isArray(article?.warnings) ? article.warnings.map((item: unknown) => truncate(String(item), 300)) : [])];
   if (args.organization_id !== undefined && !article?.organization) {
     warnings.push(
       `dev.to saved the article under the account itself, not organization ${args.organization_id}: `
@@ -229,8 +271,9 @@ const connector = defineConnector({
   vendor: 'devto',
   label: 'dev.to',
   origins: ['https://dev.to'],
-  credentials: ['apikey'],
-  credentialLabels: { apikey: 'dev.to API key' },
+  credentials: ['apikey', 'aidisclosure'],
+  requiredCredentials: [['apikey']],
+  credentialLabels: { apikey: 'dev.to API key', aidisclosure: 'dev.to AI disclosure setting' },
   authHeaders: (credentials) => ({
     'api-key': credentials['apikey'] as string,
     accept: 'application/vnd.forem.api-v1+json',
@@ -330,15 +373,25 @@ const connector = defineConnector({
             minimum: 1,
             description: 'Post under this dev.to organization (the account must be a member). Its id comes from api_get /api/organizations/<username>.',
           },
-          ai_disclosure_level: { type: 'string', enum: [...DISCLOSURE_LEVELS], description: DISCLOSURE_HELP },
+          ai_disclosure_level: { type: 'string', enum: [...DISCLOSURE_LEVELS], description: `${DISCLOSURE_HELP} Required otherwise.` },
         },
-        required: ['title', 'body_markdown', 'ai_disclosure_level'],
+        required: ['title', 'body_markdown'],
         additionalProperties: false,
       },
       async run(args: ArticleArgs, h) {
         assertNoFrontMatter(args.body_markdown);
-        const { data } = await saveArticle(h, 'POST', '/api/articles', { ...articleBody(args), published: false });
-        return trimSaved(data, args);
+        const setting = settingLevel(h);
+        const level = setting ?? args.ai_disclosure_level;
+        if (!level) {
+          throw new ToolFailure(
+            "Invalid arguments for create_draft_article: `ai_disclosure_level` is required, since the connection's AI disclosure setting leaves it "
+              + 'to each article: fully_autonomous when an AI wrote it, some_ai when a person wrote it with AI help, no_ai only when a person '
+              + 'wrote it with no AI help. Nothing was sent to dev.to.',
+          );
+        }
+        const article = { ...articleBody(args), ai_disclosure_level: level, published: false };
+        const { data } = await saveArticle(h, 'POST', '/api/articles', article);
+        return trimSaved(data, args, replacedLevel(setting, args.ai_disclosure_level));
       },
     },
     {
@@ -363,13 +416,16 @@ const connector = defineConnector({
       },
       async run(args: ArticleArgs & { id: number; published?: boolean }, h) {
         assertNoFrontMatter(args.body_markdown);
+        const setting = settingLevel(h);
         const article = articleBody(args);
         if (args.published !== undefined) article['published'] = args.published;
         if (!Object.keys(article).length) {
           throw new ToolFailure('Nothing to change: give published or at least one article field besides id. Nothing was changed.');
         }
+        // The connection's setting labels every article this tool changes, an older one included.
+        if (setting) article['ai_disclosure_level'] = setting;
         const { data } = await saveArticle(h, 'PUT', `/api/articles/${args.id}`, article);
-        return trimSaved(data, args);
+        return trimSaved(data, args, replacedLevel(setting, args.ai_disclosure_level));
       },
     },
     {
@@ -455,6 +511,16 @@ const connector = defineConnector({
         + 'or /api/comments (with a_id in query). Reference: https://developers.forem.com/api/v1.',
       basePath: '/api/',
       methods: ['POST', 'PUT', 'DELETE'],
+      guard(request, h) {
+        if (!isArticleWrite(request)) return;
+        const setting = settingLevel(h);
+        if (setting) {
+          throw new ToolFailure(
+            `The connection's AI disclosure setting labels every article ${setting}, so articles are created and changed with `
+              + 'create_draft_article and update_article, which apply it. Nothing was sent.',
+          );
+        }
+      },
     }),
   ],
 });
