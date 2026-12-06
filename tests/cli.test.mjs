@@ -179,7 +179,10 @@ test('--list, --version, an unknown connector and a bad CONNECTOR_ACCOUNTS', () 
   assert.match(list.stdout, /serper\n {2}env: {3}SERPER_APIKEY\n {2}tools: web_search/);
   // These need every variable and offer no account picker, so neither line appears in their entries.
   const entries = Object.fromEntries(list.stdout.trim().split('\n\n').map((entry) => [entry.split('\n')[0], entry]));
-  for (const vendor of ['bluesky', 'devto', 'serper']) assert.doesNotMatch(entries[vendor], /needs:|accounts:/, vendor);
+  for (const vendor of ['bluesky', 'serper']) assert.doesNotMatch(entries[vendor], /needs:|accounts:/, vendor);
+  // One with an optional variable names what a call needs.
+  assert.match(entries['devto'], /^devto\n {2}env: {3}DEVTO_APIKEY, DEVTO_AIDISCLOSURE\n {2}needs: DEVTO_APIKEY\n/);
+  assert.doesNotMatch(entries['devto'], /accounts:/);
   // One with alternatives and account pickers prints both.
   assert.match(entries['meta-ads'], /\n {2}needs: {4}META_ADS_ACCESS_TOKEN, or META_ADS_SYSTEMUSERTOKEN\n/);
   assert.match(entries['meta-ads'], /\n {2}accounts: ad_accounts \(Meta ad accounts, one or more, listed by list_ad_accounts\)\n {12}pages \(/);
