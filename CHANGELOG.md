@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.5 (2026-12-06)
 
 - `devto`: an optional AI disclosure setting for the connection, `aidisclosure` (`DEVTO_AIDISCLOSURE`). Set to `some_ai` or `fully_autonomous`, it labels every article that `create_draft_article` and `update_article` create or change, whatever level the call gives (a different one is reported in `warnings`), and `api_request` then refuses to create or change articles. Without it, or with `agent`, each article gets its own label as before, and `create_draft_article` still asks for `ai_disclosure_level`. `no_ai` is never a setting.
 
