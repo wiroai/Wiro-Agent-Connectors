@@ -26,8 +26,13 @@ import { describe, readPart, readUpTo, SourceProblem, STRONG_ETAG, type SourcePa
 // same log lines, capped replies). The upload address carries its own token,
 // so the connection's token never goes with them.
 
-/** The upload hosts TikTok's media transfer guide shows. Origins are exact: an upload address on any other host is refused before anything is sent. */
-export const UPLOAD_ORIGINS = ['https://open-upload.tiktokapis.com', 'https://upload.us.tiktokapis.com'];
+/**
+ * TikTok's upload hosts: the two its media transfer guide shows, and the
+ * Singapore one it gives some accounts (seen in a live post on 2026-12-07).
+ * Origins are exact: an upload address on any other host is refused before
+ * anything is sent.
+ */
+export const UPLOAD_ORIGINS = ['https://open-upload.tiktokapis.com', 'https://upload.us.tiktokapis.com', 'https://open-upload-sg.tiktokapis.com'];
 /** A call starts another chunk only while the time it has run, plus 1.5 times its last chunk's, stays within this. */
 export const CALL_BUDGET_MS = 35_000;
 /** TikTok's upload address works for an hour after the post was started. */
@@ -275,9 +280,9 @@ export interface TransferRun {
   heldSince?: number;
 }
 
-/** What to do after an unclear answer to the last chunk: go on with the cursor, which asks TikTok first. */
-export function resumeHint(cursor: string): string {
-  return `Calling post_video again with the same video_url and cursor "${cursor}" is safe: it asks TikTok first, follows the post if TikTok `
+/** What to do after an unclear answer to the last chunk: go on with the cursor, in the tool that started the post, which asks TikTok first. */
+export function resumeHint(tool: string, cursor: string): string {
+  return `Calling ${tool} again with the same video_url and cursor "${cursor}" is safe: it asks TikTok first, follows the post if TikTok `
     + 'has the whole video, and sends only what TikTok lacks; the cursor belongs to this one post, so it never makes a second one.';
 }
 
@@ -405,7 +410,7 @@ export async function transfer(h: ToolHelpers, run: TransferRun): Promise<Upload
       }
       if (final) {
         throw new OutcomeUnknown(
-          `TikTok did not answer the last chunk of the video clearly (${reason}), so it is not known whether the post was started. ${resumeHint(run.cursor(first))}`,
+          `TikTok did not answer the last chunk of the video clearly (${reason}), so it is not known whether the post was started. ${resumeHint(h.tool, run.cursor(first))}`,
         );
       }
       return {
@@ -417,6 +422,6 @@ export async function transfer(h: ToolHelpers, run: TransferRun): Promise<Upload
   } catch (error) {
     if (error instanceof ToolFailure || error instanceof OutcomeUnknown || !finalSent) throw error;
     // A bug after the last chunk went out: the post may have been started.
-    throw new OutcomeUnknown(`The upload stopped unexpectedly after its last chunk was sent to TikTok, so it is not known whether the post was started. ${resumeHint(run.cursor(offset))}`);
+    throw new OutcomeUnknown(`The upload stopped unexpectedly after its last chunk was sent to TikTok, so it is not known whether the post was started. ${resumeHint(h.tool, run.cursor(offset))}`);
   }
 }

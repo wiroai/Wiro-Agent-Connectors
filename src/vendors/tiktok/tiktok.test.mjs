@@ -11,8 +11,28 @@ const contentInit = fixture(import.meta.url, 'content-init.json');
 const processing = fixture(import.meta.url, 'status-processing.json');
 const complete = fixture(import.meta.url, 'status-complete.json');
 const failed = fixture(import.meta.url, 'status-failed.json');
+const inboxDone = { data: { status: 'SEND_TO_USER_INBOX' }, error: { code: 'ok' } };
 const MB = 1024 * 1024;
 const VIDEO_URL = 'https://media.example.com/clip.mp4';
+const PHOTO = 'https://media.example.com/a.jpg';
+const CREATOR_INFO_KEY = 'POST https://open.tiktokapis.com/v2/post/publish/creator_info/query/';
+
+/** What the person chose for a direct post, as most tests post it: the account they saw, and a privacy level. */
+const CHOSEN = { creator_nickname: 'Acme', privacy_level: 'SELF_ONLY' };
+const PROCESSING_NOTICE = 'It may take a few minutes for TikTok to process the post and show it on the profile.';
+const INBOX_NOTICE = 'TikTok sends the creator a notification: they open it in the TikTok app\'s inbox and finish the post there, with their own caption, privacy and settings. Nothing is published until they do.';
+const MUSIC = 'https://www.tiktok.com/legal/page/global/music-usage-confirmation/en';
+const BC_POLICY = 'https://www.tiktok.com/legal/page/global/bc-policy/en';
+const BIG = 'https://media.example.com/big.mp4';
+const BIG_ARGS = { video_url: BIG, ...CHOSEN };
+const PUT_KEY = 'PUT https://open-upload.tiktokapis.com/video/';
+const STATUS_KEY = 'POST https://open.tiktokapis.com/v2/post/publish/status/fetch/';
+const PUBLISH_ID = fileInit.data.publish_id;
+
+const pathsOf = (fetch) => fetch.calls.map((call) => `${call.method} ${call.path}`);
+const putRanges = (fetch) => fetch.calls.filter((call) => call.method === 'PUT').map((call) => call.headers['content-range']);
+const sameBytes = (a, b) => Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(Buffer.from(b.buffer, b.byteOffset, b.byteLength));
+const lastJson = (fetch, path) => fetch.calls.filter((call) => call.path === path).at(-1)?.json;
 
 /** TikTok's status of a FILE_UPLOAD that has `bytes` of the video so far. */
 function uploading(bytes) {
@@ -21,10 +41,71 @@ function uploading(bytes) {
   return reply;
 }
 
-/** A fake MP4 of `size` bytes: an ftyp box, then zeros. */
-function mp4(size) {
+// ─── Video files: ISO boxes (MP4) and EBML elements (WebM) ──────
+
+const ascii = (text) => [...text].map((char) => char.charCodeAt(0));
+const u32 = (value) => [(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+/** An ISO box: its size, its type, then its content. */
+const box = (type, content) => [...u32(8 + content.length), ...ascii(type), ...content];
+const FTYP = box('ftyp', [...ascii('mp42'), 0, 0, 0, 0, ...ascii('mp42'), ...ascii('isom')]);
+
+/** The content of a version 0 mvhd at timescale 1000. */
+function mvhd(milliseconds) {
+  const content = new Array(100).fill(0);
+  content.splice(12, 4, ...u32(1000));
+  content.splice(16, 4, ...u32(milliseconds));
+  return content;
+}
+
+/** A movie header (moov) that says the video lasts `seconds`. */
+const moov = (seconds) => box('moov', box('mvhd', mvhd(Math.round(seconds * 1000))));
+/** A fragmented MP4's movie header: no length in its mvhd, the length of all fragments in mvex > mehd. */
+const fragmentedMoov = (seconds) => box('moov', [...box('mvhd', mvhd(0)), ...box('mvex', box('mehd', [0, 0, 0, 0, ...u32(seconds * 1000)]))]);
+
+/** A fake MP4 of `size` bytes: an ftyp box and `head` (by default a movie header of 10 seconds), then zeros. */
+function mp4(size, head = moov(10)) {
   const bytes = new Uint8Array(size);
-  bytes.set([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+  bytes.set([...FTYP, ...head]);
+  return bytes;
+}
+
+/** `size` bytes with a different byte in each MiB, so every chunk is told apart. */
+function patterned(size) {
+  const bytes = new Uint8Array(size);
+  for (let at = 0, block = 1; at < size; at += MB, block++) bytes.fill(block & 0xff, at, Math.min(size, at + MB));
+  return bytes;
+}
+
+/** A video file: an MP4 header (ftyp, and a movie header of `seconds`), then a different byte in each MiB. */
+function videoFile(size, seconds = 10) {
+  const bytes = patterned(size);
+  bytes.set([...FTYP, ...moov(seconds)]);
+  return bytes;
+}
+
+/** A video file whose movie header comes last, after the media data (mdat), as many encoders write it. */
+function tailMoovFile(size, seconds) {
+  const bytes = patterned(size);
+  const tail = moov(seconds);
+  bytes.set([...FTYP, ...u32(size - FTYP.length - tail.length), ...ascii('mdat')]);
+  bytes.set(tail, size - tail.length);
+  return bytes;
+}
+
+/** A fake WebM of `size` bytes whose Info element says it lasts `seconds`. */
+function webm(size, seconds) {
+  const duration = new Uint8Array(8);
+  new DataView(duration.buffer).setFloat64(0, seconds * 1000);
+  // TimecodeScale 1,000,000 ns (durations in milliseconds), then the Duration as a float.
+  const info = [0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40, 0x44, 0x89, 0x88, ...duration];
+  const unknownSize = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+  const bytes = new Uint8Array(size);
+  bytes.set([
+    0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, ...ascii('webm'), // EBML header, DocType webm
+    0x18, 0x53, 0x80, 0x67, ...unknownSize, // Segment
+    0x15, 0x49, 0xa9, 0x66, 0x80 | info.length, ...info, // Info
+    0x1f, 0x43, 0xb6, 0x75, ...unknownSize, // the first Cluster: the media
+  ]);
   return bytes;
 }
 
@@ -57,7 +138,7 @@ function tiktok({ video, status = [complete], overrides = {} } = {}) {
   return (request) => {
     const key = `${request.method} ${request.origin}${request.path}`;
     if (overrides[key]) return overrides[key](request);
-    if (key === 'POST https://open.tiktokapis.com/v2/post/publish/creator_info/query/') return jsonResponse(200, creator);
+    if (key === CREATOR_INFO_KEY) return jsonResponse(200, creator);
     if (key === 'POST https://open.tiktokapis.com/v2/post/publish/video/init/') return jsonResponse(200, request.json.source_info.source === 'FILE_UPLOAD' ? fileInit : pullInit);
     if (key === 'POST https://open.tiktokapis.com/v2/post/publish/inbox/video/init/') return jsonResponse(200, request.json.source_info.source === 'FILE_UPLOAD' ? fileInit : pullInit);
     if (key === 'POST https://open.tiktokapis.com/v2/post/publish/content/init/') return jsonResponse(200, contentInit);
@@ -76,7 +157,12 @@ function tiktok({ video, status = [complete], overrides = {} } = {}) {
   };
 }
 
-test('get_creator_info asks TikTok for the creator\'s posting options with the token', async () => {
+/** A TikTok whose creator info is changed by `change`. */
+const creatorWith = (change, options = {}) => tiktok({ ...options, overrides: { [CREATOR_INFO_KEY]: () => jsonResponse(200, { ...creator, data: { ...creator.data, ...change } }), ...options.overrides } });
+
+// ─── Creator info: what is shown before a post ──────────────────
+
+test('get_creator_info asks TikTok for the creator\'s posting options with the token, and gives the consent lines to show', async () => {
   const { module, fetch, ctx } = setup(tiktok());
   const { payload, isError } = await callTool(module, 'get_creator_info', {}, ctx);
   assert.equal(isError, false, payload.error);
@@ -86,6 +172,7 @@ test('get_creator_info asks TikTok for the creator\'s posting options with the t
   assert.equal(request.headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(request.headers['content-type'], 'application/json; charset=UTF-8');
   assert.deepEqual(payload, {
+    canPost: true,
     username: 'acme.official',
     nickname: 'Acme',
     avatarUrl: creator.data.creator_avatar_url,
@@ -95,30 +182,58 @@ test('get_creator_info asks TikTok for the creator\'s posting options with the t
     stitchDisabled: true,
     maxVideoPostDurationSec: 300,
     account: 'acme.official',
+    consent: `By posting, you agree to TikTok's Music Usage Confirmation (${MUSIC}).`,
+    consentWithBrandedContent: `By posting, you agree to TikTok's Branded Content Policy (${BC_POLICY}) and Music Usage Confirmation (${MUSIC}).`,
   });
 });
 
-test('an error TikTok sends with HTTP 200 is a failure with its code', async () => {
-  const { module, ctx } = setup(() => jsonResponse(200, fixture(import.meta.url, 'creator-info-capped.json')));
+test('a creator TikTok does not let post now gets canPost false with why, and posts stop before anything is sent', async () => {
+  for (const [code, reason] of [
+    ['spam_risk_too_many_posts', 'it has reached TikTok\'s daily limit of posts made through apps'],
+    ['spam_risk_user_banned_from_posting', 'TikTok does not let it post right now'],
+    ['reached_active_user_cap', 'the TikTok app this connection uses has reached its daily number of accounts posting through it'],
+  ]) {
+    // TikTok sends these with HTTP 200 (intentional, its reference says).
+    const capped = setup(() => jsonResponse(200, { data: {}, error: { code, message: 'Refused.', log_id: '1' } }));
+    const info = await callTool(capped.module, 'get_creator_info', {}, capped.ctx);
+    assert.equal(info.isError, false, info.payload.error);
+    assert.deepEqual(info.payload, { canPost: false, cannotPost: `This TikTok account cannot post right now: ${reason}. Try again later.`, vendorCode: code, account: 'Acme' });
+
+    const video = await callTool(capped.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, capped.ctx);
+    assert.equal(video.isError, true);
+    assert.equal(video.payload.error, `This TikTok account cannot post right now: ${reason}. Try again later. Nothing was posted.`);
+    assert.equal(video.payload.vendorCode, code);
+    const photos = await callTool(capped.module, 'post_photos', { image_urls: [PHOTO], ...CHOSEN }, capped.ctx);
+    assert.equal(photos.payload.error, video.payload.error);
+    assert.deepEqual(capped.fetch.calls.map((call) => call.path), Array(3).fill('/v2/post/publish/creator_info/query/'), 'nothing after the creator checks');
+  }
+});
+
+test('any other error TikTok sends with HTTP 200 is a failure with its code', async () => {
+  const refusing = () => jsonResponse(200, { data: {}, error: { code: 'invalid_params', message: 'The request is not valid.', log_id: '1' } });
+  const { module, ctx } = setup(refusing);
   const { payload, isError } = await callTool(module, 'get_creator_info', {}, ctx);
   assert.equal(isError, true);
-  assert.equal(payload.vendorCode, 'spam_risk_too_many_posts');
-  assert.equal(payload.error, 'TikTok refused the request (spam_risk_too_many_posts): The user has reached the maximum number of posts allowed in a day.');
+  assert.equal(payload.vendorCode, 'invalid_params');
+  assert.equal(payload.error, 'TikTok refused the request (invalid_params): The request is not valid.');
 
-  const posting = setup(() => jsonResponse(200, fixture(import.meta.url, 'creator-info-capped.json')));
-  const refused = await callTool(posting.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, posting.ctx);
+  const posting = setup(refusing);
+  const refused = await callTool(posting.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, posting.ctx);
   assert.match(refused.payload.error, /Nothing was changed\.$/);
   assert.equal(posting.fetch.calls.length, 1, 'nothing after the creator check');
 });
 
-test('post_video FILE_UPLOAD checks the creator, downloads the video, uploads it in one chunk and waits for the post', async () => {
-  const video = mp4(MB);
-  const { module, fetch, ctx } = setup(tiktok({ video }));
+// ─── Direct posts: the person's choices, checked first ──────────
+
+test('post_video FILE_UPLOAD checks the creator, reads the video and its length, uploads it in one chunk and waits for the post', async () => {
+  const { module, fetch, ctx } = setup(tiktok({ video: mp4(MB) }));
   const { payload, isError } = await callTool(module, 'post_video', {
     video_url: VIDEO_URL,
+    creator_nickname: 'Acme',
     caption: 'Behind the scenes #studio @acme',
     privacy_level: 'PUBLIC_TO_EVERYONE',
-    disable_stitch: false,
+    allow_comment: true,
+    allow_duet: true,
     is_aigc: true,
   }, ctx);
   assert.equal(isError, false, payload.error);
@@ -135,7 +250,11 @@ test('post_video FILE_UPLOAD checks the creator, downloads the video, uploads it
     post_info: {
       title: 'Behind the scenes #studio @acme',
       privacy_level: 'PUBLIC_TO_EVERYONE',
+      disable_comment: false,
+      disable_duet: false,
       disable_stitch: true,
+      brand_content_toggle: false,
+      brand_organic_toggle: false,
       is_aigc: true,
     },
     source_info: { source: 'FILE_UPLOAD', video_size: MB, chunk_size: MB, total_chunk_count: 1 },
@@ -146,20 +265,189 @@ test('post_video FILE_UPLOAD checks the creator, downloads the video, uploads it
   assert.equal(upload.headers['content-type'], 'video/mp4');
   assert.equal(upload.body.length, MB);
   assert.deepEqual(status.json, { publish_id: fileInit.data.publish_id });
-  assert.equal(payload.publishId, fileInit.data.publish_id);
-  assert.equal(payload.status, 'PUBLISH_COMPLETE');
-  assert.equal(payload.published, true);
-  assert.equal(payload.account, 'acme.official');
-  assert.equal(payload.privacyLevel, 'PUBLIC_TO_EVERYONE');
-  assert.equal(payload.postIds, undefined, 'a post id beyond 2^53 is never passed on rounded');
-  assert.match(payload.note, /stitches turned off for every post/);
-  assert.match(payload.note, /post id is too long to pass on exactly/);
+  assert.deepEqual(payload, {
+    publishId: fileInit.data.publish_id,
+    status: 'PUBLISH_COMPLETE',
+    published: true,
+    done: true,
+    mode: 'DIRECT_POST',
+    source: 'FILE_UPLOAD',
+    account: 'acme.official',
+    nickname: 'Acme',
+    privacyLevel: 'PUBLIC_TO_EVERYONE',
+    notice: PROCESSING_NOTICE,
+    durationSeconds: 10,
+    bytes: MB,
+    note: 'TikTok\'s post id is too long to pass on exactly; the post is on the creator\'s profile.',
+  }, 'a post id beyond 2^53 is never passed on rounded');
+});
+
+test('the account must be the one the person saw, and the privacy level one they chose from the creator\'s options', async () => {
+  const { module, fetch, ctx } = setup(tiktok());
+  const post = (args) => callTool(module, 'post_video', { video_url: VIDEO_URL, ...args }, ctx);
+
+  const unnamed = await post({ privacy_level: 'SELF_ONLY' });
+  assert.equal(unnamed.payload.error, 'creator_nickname is required: call get_creator_info, show the person the account the post goes to ("Acme") and pass its nickname. Nothing was posted.');
+  const other = await post({ creator_nickname: 'Someone else', privacy_level: 'SELF_ONLY' });
+  assert.equal(other.payload.error, 'The connected TikTok account is "Acme" now, not "Someone else": show the person this account before posting. Nothing was posted.');
+
+  const unchosen = await post({ creator_nickname: 'Acme' });
+  assert.equal(unchosen.payload.error, 'privacy_level is required and has no default: ask the person to choose one of PUBLIC_TO_EVERYONE, MUTUAL_FOLLOW_FRIENDS, SELF_ONLY. Nothing was posted.');
+  const notOffered = await post({ creator_nickname: 'Acme', privacy_level: 'FOLLOWER_OF_CREATOR' });
+  assert.equal(notOffered.payload.error, 'This creator cannot post with privacy_level FOLLOWER_OF_CREATOR: ask the person to choose one of PUBLIC_TO_EVERYONE, MUTUAL_FOLLOW_FRIENDS, SELF_ONLY. Nothing was posted.');
+  const photos = await callTool(module, 'post_photos', { image_urls: [PHOTO], creator_nickname: 'Acme' }, ctx);
+  assert.match(photos.payload.error, /^privacy_level is required and has no default/);
+  assert.equal(fetch.calls.length, 5);
+  assert.ok(fetch.calls.every((call) => call.path === '/v2/post/publish/creator_info/query/'), 'only the creator checks were sent');
+
+  // The nickname with other spacing, or the account's username, names the same account.
+  for (const name of [' Acme ', 'acme.official', '@acme.official']) {
+    const named = await post({ creator_nickname: name, privacy_level: 'SELF_ONLY' });
+    assert.equal(named.isError, false, `${name}: ${named.payload.error}`);
+    assert.equal(named.payload.nickname, 'Acme');
+  }
+});
+
+test('comments, duets and stitches stay off unless the person turns them on, and cannot be turned on where the creator turned them off', async () => {
+  const { module, fetch, ctx } = setup(tiktok());
+  const quiet = await callTool(module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, ctx);
+  assert.equal(quiet.isError, false, quiet.payload.error);
+  const sent = lastJson(fetch, '/v2/post/publish/video/init/').post_info;
+  assert.deepEqual([sent.disable_comment, sent.disable_duet, sent.disable_stitch], [true, true, true]);
+
+  // creator-info.json: the creator turned stitches off.
+  const stitch = await callTool(module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN, allow_stitch: true }, ctx);
+  assert.equal(stitch.payload.error, 'The creator has stitches turned off in their TikTok settings, so this post cannot allow it: leave allow_stitch out. Nothing was posted.');
+
+  const locked = setup(creatorWith({ comment_disabled: true, duet_disabled: true }));
+  const both = await callTool(locked.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN, allow_comment: true, allow_duet: true }, locked.ctx);
+  assert.equal(both.payload.error, 'The creator has comments and duets turned off in their TikTok settings, so this post cannot allow them: leave allow_comment and allow_duet out. Nothing was posted.');
+  const photo = await callTool(locked.module, 'post_photos', { image_urls: [PHOTO], ...CHOSEN, allow_comment: true }, locked.ctx);
+  assert.equal(photo.payload.error, 'The creator has comments turned off in their TikTok settings, so this post cannot allow it: leave allow_comment out. Nothing was posted.');
+  assert.equal(locked.fetch.calls.some((call) => call.path.endsWith('/init/')), false);
+
+  const photoTool = locked.module.tools.find((tool) => tool.name === 'post_photos');
+  assert.deepEqual(['allow_duet', 'allow_stitch'].filter((name) => name in photoTool.inputSchema.properties), [], 'a photo post has comments only');
+});
+
+test('commercial content is off unless disclosed, then labelled as TikTok labels it; branded content is never private', async () => {
+  const { module, fetch, ctx } = setup(tiktok());
+  const post = (args) => callTool(module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN, ...args }, ctx);
+  const toggles = () => {
+    const info = lastJson(fetch, '/v2/post/publish/video/init/').post_info;
+    return [info.brand_organic_toggle, info.brand_content_toggle];
+  };
+
+  const undisclosed = await post({ your_brand: true });
+  assert.equal(undisclosed.payload.error, 'your_brand and branded_content go with disclose_commercial_content: set it to true when the person says the post promotes something, or leave them out. Nothing was posted.');
+  const unticked = await post({ disclose_commercial_content: true });
+  assert.equal(unticked.payload.error, 'You need to indicate if your content promotes yourself, a third party, or both: set your_brand, branded_content or both as the person says, or turn disclose_commercial_content off. Nothing was posted.');
+  const privateBranded = await post({ disclose_commercial_content: true, branded_content: true });
+  assert.equal(privateBranded.payload.error, 'Branded content visibility cannot be set to private: ask the person for another privacy_level, or leave branded_content out. Nothing was posted.');
+  assert.equal(fetch.calls.some((call) => call.path.endsWith('/init/')), false, 'none of them started a post');
+
+  const plain = await post({});
+  assert.equal(plain.payload.label, undefined);
+  assert.deepEqual(toggles(), [false, false]);
+  const own = await post({ disclose_commercial_content: true, your_brand: true });
+  assert.equal(own.isError, false, own.payload.error);
+  assert.equal(own.payload.label, 'Promotional content');
+  assert.equal(own.payload.privacyLevel, 'SELF_ONLY', 'promoting one\'s own business may be private');
+  assert.deepEqual(toggles(), [true, false]);
+  const paid = await post({ privacy_level: 'PUBLIC_TO_EVERYONE', disclose_commercial_content: true, branded_content: true });
+  assert.equal(paid.payload.label, 'Paid partnership');
+  assert.deepEqual(toggles(), [false, true]);
+  const both = await post({ privacy_level: 'MUTUAL_FOLLOW_FRIENDS', disclose_commercial_content: true, your_brand: true, branded_content: true });
+  assert.equal(both.payload.label, 'Paid partnership');
+  assert.deepEqual(toggles(), [true, true]);
+
+  // Photo posts follow the same rules.
+  const photo = await callTool(module, 'post_photos', { image_urls: [PHOTO], ...CHOSEN, disclose_commercial_content: true, branded_content: true }, ctx);
+  assert.match(photo.payload.error, /^Branded content visibility cannot be set to private/);
+  const promoted = await callTool(module, 'post_photos', { image_urls: [PHOTO], ...CHOSEN, disclose_commercial_content: true, your_brand: true }, ctx);
+  assert.equal(promoted.payload.label, 'Promotional content');
+  const photoInfo = lastJson(fetch, '/v2/post/publish/content/init/').post_info;
+  assert.deepEqual([photoInfo.brand_organic_toggle, photoInfo.brand_content_toggle], [true, false]);
+});
+
+test('a direct post refuses a video longer than the creator may post, or whose length cannot be read, before it is started', async () => {
+  const post = async (video, args = {}) => {
+    const harness = setup(tiktok({ video }));
+    const result = await callTool(harness.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN, ...args }, harness.ctx);
+    return { ...result, fetch: harness.fetch };
+  };
+
+  // creator-info.json: up to 300 seconds.
+  const tooLong = await post(mp4(MB, moov(301)));
+  assert.equal(tooLong.payload.error, 'The video is 301 seconds long, and this TikTok account may post videos of up to 300 seconds: shorten it first. Nothing was posted.');
+  assert.equal(tooLong.fetch.calls.some((call) => call.path.endsWith('/init/')), false);
+  const fits = await post(mp4(MB, moov(300.04)));
+  assert.equal(fits.isError, false, fits.payload.error);
+  assert.equal(fits.payload.durationSeconds, 300, 'a container\'s rounding is no reason to refuse');
+
+  const headless = await post(mp4(MB, []));
+  assert.equal(headless.payload.error, 'The video\'s length could not be read (the file has no movie header with its length), and TikTok asks for it to be checked against the longest video this account may post (300 seconds) first. Make it an MP4 with its movie header (moov), then post it again. Nothing was posted.');
+  assert.equal(headless.fetch.calls.some((call) => call.path.endsWith('/init/')), false);
+
+  const fragmented = await post(mp4(MB, fragmentedMoov(20)));
+  assert.equal(fragmented.payload.durationSeconds, 20, fragmented.payload.error);
+  const longFragments = await post(mp4(MB, fragmentedMoov(320)));
+  assert.match(longFragments.payload.error, /^The video is 320 seconds long/);
+
+  const clip = await post(webm(MB, 12.345));
+  assert.equal(clip.isError, false, clip.payload.error);
+  assert.equal(clip.payload.durationSeconds, 12.3);
+  assert.equal(clip.fetch.calls.find((call) => call.method === 'PUT').headers['content-type'], 'video/webm');
+  const longClip = await post(webm(MB, 400));
+  assert.equal(longClip.payload.error, 'The video is 400 seconds long, and this TikTok account may post videos of up to 300 seconds: shorten it first. Nothing was posted.');
+
+  // A creator TikTok gives no limit for: the length is still read, and shown.
+  const unlimited = setup(creatorWith({ max_video_post_duration_sec: undefined }, { video: mp4(MB, moov(900)) }));
+  const anyLength = await callTool(unlimited.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, unlimited.ctx);
+  assert.equal(anyLength.payload.durationSeconds, 900, anyLength.payload.error);
+});
+
+test('a movie header after the media data is read where it starts, before the post is started; one too far in is refused', async () => {
+  const file = tailMoovFile(25 * MB + 123, 42);
+  const { module, fetch, ctx, server, target } = bigPost(file);
+  const { payload, isError } = await callTool(module, 'post_video', BIG_ARGS, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.equal(payload.durationSeconds, 42);
+  assert.deepEqual(server.reads, ['bytes=0-10485759', `bytes=${file.length - 116}-${file.length - 1}`, `bytes=10485760-${file.length - 1}`], 'the first chunk, the movie header, then the rest');
+  assert.deepEqual(pathsOf(fetch).slice(0, 4), ['POST /v2/post/publish/creator_info/query/', 'GET /big.mp4', 'GET /big.mp4', 'POST /v2/post/publish/video/init/']);
+  assert.deepEqual(target.chunks, [[0, 10 * MB - 1], [10 * MB, file.length - 1]]);
+
+  // PULL_FROM_URL: the start, then the movie header; TikTok downloads the rest itself.
+  const pullFile = tailMoovFile(40 * MB, 42);
+  const pullServer = fileServer(pullFile);
+  const pull = setup(tiktok({ overrides: { [`GET ${VIDEO_URL}`]: (request) => pullServer.handler(request) } }));
+  const pulled = await callTool(pull.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN }, pull.ctx);
+  assert.equal(pulled.isError, false, pulled.payload.error);
+  assert.equal(pulled.payload.durationSeconds, 42);
+  assert.deepEqual(pullServer.reads, ['bytes=0-1048575', `bytes=${pullFile.length - 116}-${pullFile.length - 1}`]);
+
+  // Media data, then two more boxes running past each part read: the movie header is not looked for any further.
+  const far = patterned(30 * MB);
+  far.set([...FTYP, ...u32(12 * MB - FTYP.length), ...ascii('mdat')]);
+  far.set([...u32(MB), ...ascii('free')], 12 * MB);
+  far.set([...u32(MB), ...ascii('free')], 13 * MB);
+  far.set(moov(10), 14 * MB);
+  const deep = bigPost(far);
+  const refused = await callTool(deep.module, 'post_video', BIG_ARGS, deep.ctx);
+  assert.equal(refused.payload.error, 'The video\'s length could not be read (its movie header is too far into the file), and TikTok asks for it to be checked against the longest video this account may post (300 seconds) first. Make it an MP4 with its movie header (moov), then post it again. Nothing was posted.');
+  assert.deepEqual(deep.server.reads, ['bytes=0-10485759', `bytes=${12 * MB}-${12 * MB + 256 * 1024 - 1}`, `bytes=${13 * MB}-${13 * MB + 256 * 1024 - 1}`]);
+  assert.equal(deep.fetch.calls.some((call) => call.path.endsWith('/init/')), false);
+
+  // A movie header that cannot be read is no post either.
+  const unreadable = bigPost(file, { server: { handler: (request) => (request.headers.range === 'bytes=0-10485759' ? fileServer(file).handler(request) : jsonResponse(403, {})) } });
+  const stopped = await callTool(unreadable.module, 'post_video', BIG_ARGS, unreadable.ctx);
+  assert.equal(stopped.payload.error, 'The video URL answered HTTP 403. The video\'s length could not be checked, so nothing was posted.');
 });
 
 test('a larger video goes in 10 MB chunks, the last one holding the rest', async () => {
   const size = 25 * MB + 123;
   const { module, fetch, ctx } = setup(tiktok({ video: mp4(size) }));
-  const { payload, isError } = await callTool(module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, ctx);
+  const { payload, isError } = await callTool(module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, ctx);
   assert.equal(isError, false, payload.error);
   const init = fetch.calls.find((call) => call.path === '/v2/post/publish/video/init/');
   assert.deepEqual(init.json.source_info, { source: 'FILE_UPLOAD', video_size: size, chunk_size: 10 * MB, total_chunk_count: 2 });
@@ -168,40 +456,52 @@ test('a larger video goes in 10 MB chunks, the last one holding the rest', async
   assert.deepEqual(puts.map((call) => call.body.length), [10 * MB, size - 10 * MB]);
 });
 
-test('post_video PULL_FROM_URL lets TikTok download the video and follows the status until it is done', async () => {
-  const { module, fetch, ctx } = setup(tiktok({ status: [processing, processing, complete] }));
-  const { payload, isError } = await callTool(module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', privacy_level: 'SELF_ONLY', wait_seconds: 30 }, ctx);
+test('post_video PULL_FROM_URL reads only the start of the video for its length, lets TikTok download it, and follows the status until it is done', async () => {
+  const file = videoFile(40 * MB, 33);
+  const server = fileServer(file);
+  const { module, fetch, ctx } = setup(tiktok({ status: [processing, processing, complete], overrides: { [`GET ${VIDEO_URL}`]: (request) => server.handler(request) } }));
+  const { payload, isError } = await callTool(module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN, wait_seconds: 30 }, ctx);
   assert.equal(isError, false, payload.error);
-  assert.equal(fetch.calls.some((call) => call.url === VIDEO_URL), false, 'TikTok downloads it, not the connector');
+  assert.deepEqual(server.reads, ['bytes=0-1048575'], 'its first MiB, for its type and length: TikTok downloads the video itself');
+  const download = fetch.calls.find((call) => call.url === VIDEO_URL);
+  assert.deepEqual(Object.keys(download.headers).sort(), ['accept', 'range', 'user-agent'], 'a download carries no token');
   const init = fetch.calls.find((call) => call.path === '/v2/post/publish/video/init/');
   assert.deepEqual(init.json.source_info, { source: 'PULL_FROM_URL', video_url: VIDEO_URL });
   assert.equal(fetch.calls.filter((call) => call.path === '/v2/post/publish/status/fetch/').length, 3);
   assert.equal(payload.status, 'PUBLISH_COMPLETE');
+  assert.equal(payload.durationSeconds, 33);
+  assert.equal(payload.notice, PROCESSING_NOTICE);
+
+  const tooLong = setup(tiktok({ video: mp4(MB, moov(600)) }));
+  const refused = await callTool(tooLong.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN }, tooLong.ctx);
+  assert.match(refused.payload.error, /^The video is 600 seconds long/);
+  assert.equal(tooLong.fetch.calls.some((call) => call.path.endsWith('/init/')), false);
 });
 
 test('a post still processing when the wait ends says to check later, never to post again', async () => {
   const quick = setup(tiktok({ status: [processing] }));
-  const now = await callTool(quick.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', privacy_level: 'SELF_ONLY', wait_seconds: 0 }, quick.ctx);
+  const now = await callTool(quick.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN, wait_seconds: 0 }, quick.ctx);
   assert.equal(now.isError, false);
   assert.equal(now.payload.status, 'PROCESSING_DOWNLOAD');
   assert.equal(now.payload.published, false);
+  assert.equal(now.payload.notice, PROCESSING_NOTICE);
   assert.match(now.payload.note, /TikTok is still processing it, which often takes a minute or more\. Call get_post_status with publish_id v_pub_url~v2-1\.7300000000000000001 \(it can wait up to 30 seconds\) to follow it; do not post it again\./);
   assert.equal(quick.fetch.calls.filter((call) => call.path === '/v2/post/publish/status/fetch/').length, 1);
 
   const controller = new AbortController();
   const cancelled = setup(tiktok({ status: [() => { controller.abort(); return jsonResponse(200, processing); }] }), { signal: controller.signal });
-  const stopped = await callTool(cancelled.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', privacy_level: 'SELF_ONLY', wait_seconds: 30 }, cancelled.ctx);
+  const stopped = await callTool(cancelled.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN, wait_seconds: 30 }, cancelled.ctx);
   assert.match(stopped.payload.note, /Stopped waiting because the call was cancelled\./);
   assert.equal(cancelled.fetch.calls.filter((call) => call.path === '/v2/post/publish/status/fetch/').length, 1);
 
   const unreadable = setup(tiktok({ status: [() => jsonResponse(500, { error: { code: 'internal_error', message: 'busy' } })] }));
-  const sent = await callTool(unreadable.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', privacy_level: 'SELF_ONLY' }, unreadable.ctx);
+  const sent = await callTool(unreadable.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN }, unreadable.ctx);
   assert.equal(sent.isError, false, 'the post went out: a failed status read is no reason to post again');
   assert.equal(sent.payload.status, 'UNKNOWN');
   assert.match(sent.payload.note, /The post was sent, but its status could not be read/);
   assert.match(sent.payload.note, /Call get_post_status with publish_id v_pub_url~v2-1\.7300000000000000001 to see whether TikTok published it; do not post it again\./);
 
-  const tooLong = await callTool(quick.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY', wait_seconds: 31 }, quick.ctx);
+  const tooLong = await callTool(quick.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN, wait_seconds: 31 }, quick.ctx);
   assert.match(tooLong.payload.error, /wait_seconds/, 'waits are capped at 30 seconds');
 });
 
@@ -216,7 +516,7 @@ test('a post waits only until 35 seconds into the call, so its publish_id reache
       },
     },
   }));
-  const posted = await callTool(slow.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY', wait_seconds: 30 }, slow.ctx);
+  const posted = await callTool(slow.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN, wait_seconds: 30 }, slow.ctx);
   assert.equal(posted.isError, false, posted.payload.error);
   assert.equal(slow.fetch.calls.filter((call) => call.path === '/v2/post/publish/status/fetch/').length, 3);
   assert.equal(posted.payload.publishId, fileInit.data.publish_id);
@@ -232,7 +532,7 @@ test('a post waits only until 35 seconds into the call, so its publish_id reache
       },
     },
   }));
-  const late = await callTool(slower.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, slower.ctx);
+  const late = await callTool(slower.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, slower.ctx);
   assert.equal(late.isError, false, late.payload.error);
   assert.equal(slower.fetch.calls.some((call) => call.path === '/v2/post/publish/status/fetch/'), false);
   assert.equal(late.payload.status, 'UNKNOWN');
@@ -253,59 +553,18 @@ test('get_post_status follows a post for as long as asked, and on its own reads 
 
 test('a failed post says why, with TikTok\'s reason', async () => {
   const { module, ctx } = setup(tiktok({ status: [failed] }));
-  const { payload, isError } = await callTool(module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, ctx);
+  const { payload, isError } = await callTool(module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, ctx);
   assert.equal(isError, true);
   assert.equal(payload.vendorCode, 'frame_rate_check_failed');
   assert.match(payload.error, /TikTok did not publish it: the frame rate is not supported \(23 to 60 FPS\) \(publish_id v_pub_file~v2-1\.7300000000000000000\)\. Nothing was posted\./);
 });
 
-test('the privacy level must be one the creator may use, and branded content cannot be private', async () => {
+test('post_photos posts the photo URLs for TikTok to download, with the person\'s choices, the cover and music', async () => {
   const { module, fetch, ctx } = setup(tiktok());
-  const notAllowed = await callTool(module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'FOLLOWER_OF_CREATOR' }, ctx);
-  assert.match(notAllowed.payload.error, /cannot post with privacy_level FOLLOWER_OF_CREATOR: choose one of PUBLIC_TO_EVERYONE, MUTUAL_FOLLOW_FRIENDS, SELF_ONLY/);
-  const missing = await callTool(module, 'post_photos', { image_urls: ['https://media.example.com/a.jpg'] }, ctx);
-  assert.match(missing.payload.error, /privacy_level is required for a direct post/);
-  const branded = await callTool(module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY', brand_content_toggle: true }, ctx);
-  assert.match(branded.payload.error, /Branded content \(brand_content_toggle\) cannot be private/);
-  assert.equal(fetch.calls.every((call) => call.path === '/v2/post/publish/creator_info/query/'), true, 'only the creator checks were sent');
-});
-
-test('MEDIA_UPLOAD sends the video to the creator\'s inbox without the direct-post settings', async () => {
-  const { module, fetch, ctx } = setup(tiktok({ status: [{ data: { status: 'SEND_TO_USER_INBOX' }, error: { code: 'ok' } }] }));
-  const { payload, isError } = await callTool(module, 'post_video', { video_url: VIDEO_URL, post_mode: 'MEDIA_UPLOAD' }, ctx);
-  assert.equal(isError, false, payload.error);
-  assert.equal(fetch.calls.some((call) => call.path === '/v2/post/publish/creator_info/query/'), false);
-  const init = fetch.calls.find((call) => call.path === '/v2/post/publish/inbox/video/init/');
-  assert.deepEqual(Object.keys(init.json), ['source_info']);
-  assert.equal(payload.sentToInbox, true);
-  assert.equal(payload.published, false);
-});
-
-test('MEDIA_UPLOAD refuses a caption or post settings it could not send, before anything is sent', async () => {
-  const { module, fetch, ctx } = setup(tiktok());
-  const video = await callTool(module, 'post_video', { video_url: VIDEO_URL, post_mode: 'MEDIA_UPLOAD', caption: 'Hello', is_aigc: true }, ctx);
-  assert.equal(video.isError, true);
-  assert.equal(video.payload.error, 'TikTok\'s inbox upload (MEDIA_UPLOAD) takes no caption, is_aigc: the creator sets the caption and every post setting in the TikTok app when they post the draft. Leave them out, or use DIRECT_POST. Nothing was posted.');
-  const photos = await callTool(module, 'post_photos', { image_urls: ['https://media.example.com/a.jpg'], post_mode: 'MEDIA_UPLOAD', privacy_level: 'SELF_ONLY', auto_add_music: false }, ctx);
-  assert.match(photos.payload.error, /takes no privacy_level, auto_add_music: the creator sets privacy, comments, music and the branded-content labels in the TikTok app/);
-  assert.equal(fetch.calls.length, 0);
-
-  const draft = await callTool(module, 'post_photos', { image_urls: ['https://media.example.com/a.jpg'], post_mode: 'MEDIA_UPLOAD', title: 'Draft', description: 'For the app' }, ctx);
-  assert.equal(draft.isError, false, draft.payload.error);
-  const init = fetch.calls.find((call) => call.path === '/v2/post/publish/content/init/');
-  assert.deepEqual(init.json.post_info, { title: 'Draft', description: 'For the app' }, 'title and description go to the inbox too');
-  assert.equal(init.json.post_mode, 'MEDIA_UPLOAD');
-
-  const noScope = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/inbox/video/init/': () => jsonResponse(401, fixture(import.meta.url, 'error-401-scope.json')) } }));
-  const refused = await callTool(noScope.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', post_mode: 'MEDIA_UPLOAD' }, noScope.ctx);
-  assert.match(refused.payload.error, /^TikTok refused the inbox upload: MEDIA_UPLOAD needs the video\.upload permission.*\(HTTP 401\)\. TikTok said: "The user did not authorize the scope required for completing this request\."\. Nothing was changed\.$/);
-});
-
-test('post_photos posts the photo URLs for TikTok to download, with the cover and music settings', async () => {
-  const { module, fetch, ctx } = setup(tiktok());
-  const images = ['https://media.example.com/a.jpg', 'https://media.example.com/b.jpg'];
+  const images = [PHOTO, 'https://media.example.com/b.jpg'];
   const { payload, isError } = await callTool(module, 'post_photos', {
     image_urls: images,
+    creator_nickname: 'Acme',
     title: 'Launch day',
     description: 'Two looks at the new box #unboxing',
     privacy_level: 'MUTUAL_FOLLOW_FRIENDS',
@@ -313,43 +572,106 @@ test('post_photos posts the photo URLs for TikTok to download, with the cover an
     is_aigc: false,
   }, ctx);
   assert.equal(isError, false, payload.error);
+  assert.deepEqual(pathsOf(fetch), ['POST /v2/post/publish/creator_info/query/', 'POST /v2/post/publish/content/init/', 'POST /v2/post/publish/status/fetch/']);
   const init = fetch.calls.find((call) => call.path === '/v2/post/publish/content/init/');
   assert.deepEqual(init.json, {
     media_type: 'PHOTO',
     post_mode: 'DIRECT_POST',
-    post_info: { title: 'Launch day', description: 'Two looks at the new box #unboxing', privacy_level: 'MUTUAL_FOLLOW_FRIENDS', auto_add_music: true },
+    post_info: {
+      title: 'Launch day',
+      description: 'Two looks at the new box #unboxing',
+      privacy_level: 'MUTUAL_FOLLOW_FRIENDS',
+      disable_comment: true,
+      auto_add_music: true,
+      brand_content_toggle: false,
+      brand_organic_toggle: false,
+    },
     source_info: { source: 'PULL_FROM_URL', photo_cover_index: 1, photo_images: images },
     is_aigc: false,
   });
   assert.equal(payload.publishId, contentInit.data.publish_id);
   assert.equal(payload.photos, 2);
+  assert.equal(payload.mode, 'DIRECT_POST');
+  assert.equal(payload.nickname, 'Acme');
+  assert.equal(payload.notice, PROCESSING_NOTICE);
 
-  const past = await callTool(module, 'post_photos', { image_urls: images, privacy_level: 'SELF_ONLY', cover_index: 2 }, ctx);
+  const past = await callTool(module, 'post_photos', { image_urls: images, ...CHOSEN, cover_index: 2 }, ctx);
   assert.match(past.payload.error, /cover_index 2 points past the last photo/);
 });
+
+// ─── Inbox drafts: the creator posts them in the TikTok app ─────
+
+test('send_video_to_inbox sends a draft to the creator\'s inbox: no creator check, no post settings, nothing published', async () => {
+  const { module, fetch, ctx } = setup(tiktok({ status: [inboxDone] }));
+  const { payload, isError } = await callTool(module, 'send_video_to_inbox', { video_url: VIDEO_URL }, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.deepEqual(pathsOf(fetch), ['GET /clip.mp4', 'POST /v2/post/publish/inbox/video/init/', 'PUT /video/', 'POST /v2/post/publish/status/fetch/']);
+  const init = fetch.calls.find((call) => call.path === '/v2/post/publish/inbox/video/init/');
+  assert.deepEqual(init.json, { source_info: { source: 'FILE_UPLOAD', video_size: MB, chunk_size: MB, total_chunk_count: 1 } });
+  assert.equal(payload.sentToInbox, true);
+  assert.equal(payload.published, false);
+  assert.equal(payload.mode, 'MEDIA_UPLOAD');
+  assert.equal(payload.notice, INBOX_NOTICE);
+  assert.equal(payload.durationSeconds, undefined, 'the creator\'s limit is applied in the TikTok app');
+
+  // A draft takes no caption or post settings: the creator makes those choices in TikTok.
+  const settings = await callTool(module, 'send_video_to_inbox', { video_url: VIDEO_URL, caption: 'Hello', privacy_level: 'PUBLIC_TO_EVERYONE' }, ctx);
+  assert.equal(settings.isError, true);
+  assert.match(settings.payload.error, /unknown arguments "caption", "privacy_level"/);
+
+  const pull = setup(tiktok({ status: [inboxDone] }));
+  const pulled = await callTool(pull.module, 'send_video_to_inbox', { video_url: VIDEO_URL, source: 'PULL_FROM_URL' }, pull.ctx);
+  assert.equal(pulled.isError, false, pulled.payload.error);
+  assert.deepEqual(pathsOf(pull.fetch), ['POST /v2/post/publish/inbox/video/init/', 'POST /v2/post/publish/status/fetch/'], 'TikTok downloads a draft itself: nothing is read');
+
+  const noScope = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/inbox/video/init/': () => jsonResponse(401, fixture(import.meta.url, 'error-401-scope.json')) } }));
+  const refused = await callTool(noScope.module, 'send_video_to_inbox', { video_url: VIDEO_URL, source: 'PULL_FROM_URL' }, noScope.ctx);
+  assert.match(refused.payload.error, /^TikTok refused the inbox upload: it needs the video\.upload permission.*\(HTTP 401\)\. TikTok said: "The user did not authorize the scope required for completing this request\."\. Nothing was changed\.$/);
+});
+
+test('send_photos_to_inbox sends the photos with their title and description only', async () => {
+  const { module, fetch, ctx } = setup(tiktok({ status: [inboxDone] }));
+  const draft = await callTool(module, 'send_photos_to_inbox', { image_urls: [PHOTO], title: 'Draft', description: 'For the app' }, ctx);
+  assert.equal(draft.isError, false, draft.payload.error);
+  assert.deepEqual(pathsOf(fetch), ['POST /v2/post/publish/content/init/', 'POST /v2/post/publish/status/fetch/']);
+  assert.deepEqual(fetch.calls[0].json, {
+    media_type: 'PHOTO',
+    post_mode: 'MEDIA_UPLOAD',
+    post_info: { title: 'Draft', description: 'For the app' },
+    source_info: { source: 'PULL_FROM_URL', photo_cover_index: 0, photo_images: [PHOTO] },
+  });
+  assert.equal(draft.payload.sentToInbox, true);
+  assert.equal(draft.payload.notice, INBOX_NOTICE);
+
+  const settings = await callTool(module, 'send_photos_to_inbox', { image_urls: [PHOTO], privacy_level: 'SELF_ONLY', auto_add_music: false }, ctx);
+  assert.match(settings.payload.error, /unknown arguments "privacy_level", "auto_add_music"/);
+  assert.equal(fetch.calls.length, 2);
+});
+
+// ─── Unclear answers and refusals ───────────────────────────────
 
 test('a write without a clear answer is unknown only once the post may have started', async () => {
   // PULL_FROM_URL starts the post at init: an unclear init is unknown, sent once, with no publish_id to follow.
   const pull = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/video/init/': () => jsonResponse(502, { error: { code: 'internal_error' } }) } }));
-  const unknown = await callTool(pull.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', privacy_level: 'SELF_ONLY' }, pull.ctx);
+  const unknown = await callTool(pull.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN }, pull.ctx);
   assert.equal(unknown.payload.outcome, 'unknown');
   assert.equal(unknown.payload.check, 'get_post_status');
   assert.match(unknown.payload.error, /TikTok sent back no publish_id, so get_post_status has nothing to look up: before posting again, look for the post on the creator's TikTok profile in the TikTok app/);
   assert.equal(pull.fetch.calls.filter((call) => call.path.endsWith('/init/')).length, 1);
 
   const photos = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/content/init/': () => { throw new TypeError('fetch failed'); } } }));
-  const photoUnknown = await callTool(photos.module, 'post_photos', { image_urls: ['https://media.example.com/a.jpg'], privacy_level: 'SELF_ONLY' }, photos.ctx);
+  const photoUnknown = await callTool(photos.module, 'post_photos', { image_urls: [PHOTO], ...CHOSEN }, photos.ctx);
   assert.equal(photoUnknown.payload.outcome, 'unknown');
   assert.match(photoUnknown.payload.error, /no publish_id.*on the creator's TikTok profile/);
   assert.equal(photos.fetch.calls.filter((call) => call.path.endsWith('/init/')).length, 1);
 
   const inbox = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/inbox/video/init/': () => jsonResponse(504, {}) } }));
-  const inboxUnknown = await callTool(inbox.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', post_mode: 'MEDIA_UPLOAD' }, inbox.ctx);
+  const inboxUnknown = await callTool(inbox.module, 'send_video_to_inbox', { video_url: VIDEO_URL, source: 'PULL_FROM_URL' }, inbox.ctx);
   assert.match(inboxUnknown.payload.error, /look for the post among the drafts TikTok sends to the creator's inbox in the TikTok app/);
 
   // A FILE_UPLOAD posts after its last chunk: a failed init or middle chunk posts nothing.
   const init = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/video/init/': () => jsonResponse(503, {}) } }));
-  const notStarted = await callTool(init.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, init.ctx);
+  const notStarted = await callTool(init.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, init.ctx);
   assert.equal(notStarted.payload.outcome, undefined);
   assert.match(notStarted.payload.error, /Nothing was changed\./);
 
@@ -360,7 +682,7 @@ test('a write without a clear answer is unknown only once the post may have star
       'PUT https://open-upload.tiktokapis.com/video/': (request) => (request.headers['content-range'].startsWith('bytes 0-') ? jsonResponse(500, {}) : new Response(null, { status: 201 })),
     },
   }));
-  const stoppedEarly = await callTool(middle.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, middle.ctx);
+  const stoppedEarly = await callTool(middle.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, middle.ctx);
   assert.equal(stoppedEarly.isError, false, stoppedEarly.payload.error);
   assert.equal(stoppedEarly.payload.outcome, undefined);
   assert.equal(stoppedEarly.payload.done, false);
@@ -372,7 +694,7 @@ test('a write without a clear answer is unknown only once the post may have star
     status: [() => jsonResponse(500, { error: { code: 'internal_error', message: 'busy' } })],
     overrides: { 'PUT https://open-upload.tiktokapis.com/video/': () => jsonResponse(503, {}) },
   }));
-  const lastUnknown = await callTool(last.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, last.ctx);
+  const lastUnknown = await callTool(last.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, last.ctx);
   assert.equal(lastUnknown.payload.outcome, 'unknown');
   assert.equal(lastUnknown.payload.check, 'get_post_status');
   assert.match(lastUnknown.payload.error, /^TikTok did not answer the last chunk of the video clearly \(HTTP 503\), so it is not known whether the post was started\. Calling post_video again with the same video_url and cursor "[A-Za-z0-9_-]+" is safe: it asks TikTok first, follows the post if TikTok has the whole video, and sends only what TikTok lacks; the cursor belongs to this one post, so it never makes a second one\. Call get_post_status to see whether it was, before trying again\.$/);
@@ -382,13 +704,13 @@ test('a write without a clear answer is unknown only once the post may have star
 
 test('an upload address on an unknown host, or a file that is not a video, posts nothing', async () => {
   const elsewhere = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/video/init/': () => jsonResponse(200, { data: { publish_id: 'x1', upload_url: 'https://uploads.example.net/video/?id=1' }, error: { code: 'ok' } }) } }));
-  const host = await callTool(elsewhere.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, elsewhere.ctx);
+  const host = await callTool(elsewhere.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, elsewhere.ctx);
   assert.match(host.payload.error, /uploaded to uploads\.example\.net, an address this connector does not send files to\. Nothing was posted\./);
   assert.equal(elsewhere.fetch.calls.some((call) => call.method === 'PUT'), false);
 
-  // Origins are exact: another tiktokapis.com host is refused too, and the US upload host TikTok documents is taken.
+  // Origins are exact: another tiktokapis.com host is refused too, and TikTok's US and Singapore upload hosts are taken.
   const sibling = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/video/init/': () => jsonResponse(200, { data: { publish_id: 'x2', upload_url: 'https://open-upload-eu.tiktokapis.com/video/?upload_id=2' }, error: { code: 'ok' } }) } }));
-  const other = await callTool(sibling.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, sibling.ctx);
+  const other = await callTool(sibling.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, sibling.ctx);
   assert.match(other.payload.error, /uploaded to open-upload-eu\.tiktokapis\.com, an address this connector does not send files to\. Nothing was posted\./);
   assert.equal(sibling.fetch.calls.some((call) => call.method === 'PUT'), false);
   const us = setup(tiktok({
@@ -397,24 +719,37 @@ test('an upload address on an unknown host, or a file that is not a video, posts
       'PUT https://upload.us.tiktokapis.com/video/': () => new Response(null, { status: 201 }),
     },
   }));
-  const usPosted = await callTool(us.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, us.ctx);
+  const usPosted = await callTool(us.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, us.ctx);
   assert.equal(usPosted.isError, false, usPosted.payload.error);
   assert.equal(us.fetch.calls.find((call) => call.method === 'PUT').url, 'https://upload.us.tiktokapis.com/video/?upload_id=3&upload_token=example');
+  // The Singapore upload host TikTok gives some accounts.
+  const sg = setup(tiktok({
+    overrides: {
+      'POST https://open.tiktokapis.com/v2/post/publish/video/init/': () => jsonResponse(200, { data: { publish_id: 'x4', upload_url: 'https://open-upload-sg.tiktokapis.com/video/?upload_id=4&upload_token=example' }, error: { code: 'ok' } }),
+      'PUT https://open-upload-sg.tiktokapis.com/video/': () => new Response(null, { status: 201 }),
+    },
+  }));
+  const sgPosted = await callTool(sg.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, sg.ctx);
+  assert.equal(sgPosted.isError, false, sgPosted.payload.error);
+  assert.equal(sg.fetch.calls.find((call) => call.method === 'PUT').url, 'https://open-upload-sg.tiktokapis.com/video/?upload_id=4&upload_token=example');
 
   const notVideo = setup(tiktok({ video: new TextEncoder().encode('<html>not a video</html>') }));
-  const refused = await callTool(notVideo.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, notVideo.ctx);
+  const refused = await callTool(notVideo.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, notVideo.ctx);
   assert.match(refused.payload.error, /did not return an MP4, MOV or WebM video\. Nothing was posted\./);
   assert.equal(notVideo.fetch.calls.some((call) => call.path.endsWith('/init/')), false);
+  const notPulled = setup(tiktok({ video: new TextEncoder().encode('<html>not a video</html>') }));
+  const refusedPull = await callTool(notPulled.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN }, notPulled.ctx);
+  assert.match(refusedPull.payload.error, /did not return an MP4, MOV or WebM video\. Nothing was posted\./);
 
   const blocked = setup(tiktok({ overrides: {} }));
   blocked.ctx.fetch = fakeFetch(withJson((request) => (request.url === VIDEO_URL ? (() => { throw refusal(); })() : tiktok()(request))));
-  const refusedUrl = await callTool(blocked.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, blocked.ctx);
+  const refusedUrl = await callTool(blocked.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, blocked.ctx);
   assert.match(refusedUrl.payload.error, /The video URL was refused/);
 });
 
 test('TikTok\'s refusals keep its words: an unaudited app, a bad token, a rate limit', async () => {
   const unaudited = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/video/init/': () => jsonResponse(403, fixture(import.meta.url, 'error-403-unaudited.json')) } }));
-  const refused = await callTool(unaudited.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', privacy_level: 'PUBLIC_TO_EVERYONE' }, unaudited.ctx);
+  const refused = await callTool(unaudited.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN, privacy_level: 'PUBLIC_TO_EVERYONE' }, unaudited.ctx);
   assert.equal(refused.payload.status, 403);
   assert.match(refused.payload.error, /an app TikTok has not audited may post only with privacy_level SELF_ONLY/);
   assert.equal(refused.payload.outcome, undefined, 'a 403 is a clear no');
@@ -432,9 +767,9 @@ const UNVERIFIED = () => jsonResponse(403, fixture(import.meta.url, 'error-403-u
 const TIKTOK_SAID = 'TikTok said: "Please review our URL ownership verification rules at https://developers.tiktok.com/doc/content-posting-api-media-transfer-guide". Nothing was changed.';
 
 test('a photo post refused for photo URLs on an unverified host says how to post them, and sends nothing more', async () => {
-  const images = ['https://media.example.com/a.jpg', 'https://media.example.com/b.jpg'];
+  const images = [PHOTO, 'https://media.example.com/b.jpg'];
   const { module, fetch, ctx } = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/content/init/': UNVERIFIED } }));
-  const { payload, isError } = await callTool(module, 'post_photos', { image_urls: images, privacy_level: 'SELF_ONLY' }, ctx);
+  const { payload, isError } = await callTool(module, 'post_photos', { image_urls: images, ...CHOSEN }, ctx);
   assert.equal(isError, true);
   assert.equal(payload.status, 403);
   assert.equal(payload.outcome, undefined, 'a 403 is a clear no');
@@ -449,14 +784,14 @@ test('a photo post refused for photo URLs on an unverified host says how to post
 
   // The inbox takes photos by URL too, with the same rule.
   const inbox = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/content/init/': UNVERIFIED } }));
-  const draft = await callTool(inbox.module, 'post_photos', { image_urls: images, post_mode: 'MEDIA_UPLOAD' }, inbox.ctx);
+  const draft = await callTool(inbox.module, 'send_photos_to_inbox', { image_urls: images }, inbox.ctx);
   assert.match(draft.payload.error, /^TikTok refused the photo post \(TikTok downloads photos itself, only from a domain or URL prefix verified/);
   assert.equal(inbox.fetch.calls.length, 1);
 });
 
 test('a video TikTok would pull from an unverified host is refused with the way around it; a file upload\'s refusal does not blame the URL', async () => {
   const pull = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/video/init/': UNVERIFIED } }));
-  const refused = await callTool(pull.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', privacy_level: 'SELF_ONLY' }, pull.ctx);
+  const refused = await callTool(pull.module, 'post_video', { video_url: VIDEO_URL, source: 'PULL_FROM_URL', ...CHOSEN }, pull.ctx);
   assert.equal(refused.isError, true);
   assert.equal(refused.payload.outcome, undefined);
   assert.ok(refused.payload.error.startsWith(
@@ -468,7 +803,7 @@ test('a video TikTok would pull from an unverified host is refused with the way 
   assert.equal(pull.fetch.calls.filter((call) => call.path.endsWith('/init/')).length, 1);
 
   const file = setup(tiktok({ overrides: { 'POST https://open.tiktokapis.com/v2/post/publish/video/init/': () => jsonResponse(403, fixture(import.meta.url, 'error-403-unaudited.json')) } }));
-  const unaudited = await callTool(file.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'PUBLIC_TO_EVERYONE' }, file.ctx);
+  const unaudited = await callTool(file.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN, privacy_level: 'PUBLIC_TO_EVERYONE' }, file.ctx);
   assert.match(unaudited.payload.error, /^TikTok refused the post \(an app TikTok has not audited may post only with privacy_level SELF_ONLY to a private account;/);
   assert.doesNotMatch(unaudited.payload.error, /URL prefix|PULL_FROM_URL/, 'TikTok downloads nothing in a file upload');
   assert.equal(file.fetch.calls.some((call) => call.method === 'PUT'), false);
@@ -487,7 +822,7 @@ test('a whole file over the host\'s download limit (no byte ranges) is refused w
     if (request.url === VIDEO_URL) throw overLimit();
     return tiktok()(request);
   }));
-  const refused = await callTool(declared.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, declared.ctx);
+  const refused = await callTool(declared.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, declared.ctx);
   assert.equal(refused.isError, true);
   assert.equal(refused.payload.error, TOO_LARGE);
   assert.deepEqual(declared.ctx.fetch.calls.map((call) => call.path), ['/v2/post/publish/creator_info/query/', '/clip.mp4']);
@@ -504,7 +839,7 @@ test('a whole file over the host\'s download limit (no byte ranges) is refused w
     });
     return new Response(body, { status: 200, headers: { 'content-type': 'video/mp4' } });
   }));
-  const stopped = await callTool(streamed.module, 'post_video', { video_url: VIDEO_URL, post_mode: 'MEDIA_UPLOAD' }, streamed.ctx);
+  const stopped = await callTool(streamed.module, 'send_video_to_inbox', { video_url: VIDEO_URL }, streamed.ctx);
   assert.equal(stopped.payload.error, TOO_LARGE);
   assert.deepEqual(streamed.ctx.fetch.calls.map((call) => call.path), ['/clip.mp4'], 'an inbox upload checks no creator, and nothing reached TikTok');
 
@@ -514,25 +849,48 @@ test('a whole file over the host\'s download limit (no byte ranges) is refused w
     if (request.url === VIDEO_URL) throw new TypeError('fetch failed');
     return tiktok()(request);
   }));
-  const failed = await callTool(broken.module, 'post_video', { video_url: VIDEO_URL, privacy_level: 'SELF_ONLY' }, broken.ctx);
-  assert.equal(failed.payload.error, 'The video could not be downloaded (fetch failed). Nothing was posted.');
+  const failedDownload = await callTool(broken.module, 'post_video', { video_url: VIDEO_URL, ...CHOSEN }, broken.ctx);
+  assert.equal(failedDownload.payload.error, 'The video could not be downloaded (fetch failed). Nothing was posted.');
 });
 
-test('the posting tools say what TikTok downloads itself, what must be verified, and how a file upload goes on across calls', () => {
+// ─── What the tools tell the agent ──────────────────────────────
+
+test('the posting tools say what the person chooses and sees, what TikTok downloads itself, and how a file upload goes on across calls', () => {
   const { module } = loadModuleFor(import.meta.url);
   const tool = (name) => module.tools.find((candidate) => candidate.name === name);
   const video = tool('post_video');
-  assert.match(video.description, /FILE_UPLOAD \(default\) sends it to TikTok in 10 MB chunks, each read from the URL by byte range just before it goes, for about 35 seconds a call: while done is false, call again with the same video_url and cursor set to nextCursor, until done is true, within an hour of the first call\./);
-  assert.match(video.description, /A host that does not pass byte ranges on gets the whole file, which must then fit its download limit\. PULL_FROM_URL lets TikTok download it itself, only from a domain or URL prefix verified in the TikTok app's URL properties\./);
+  assert.match(video.description, /First call get_creator_info and show the person the account, the video and the caption \(theirs to edit\)\./);
+  assert.match(video.description, /The person chooses privacy_level \(no default\), which interactions to allow \(all off unless they turn them on\) and whether it promotes their own business or another brand; show TikTok's consent line, and call only once they agree\./);
+  assert.match(video.description, /Refuses a video longer than the account may post\./);
+  assert.match(video.description, /FILE_UPLOAD \(default\) sends it in 10 MB chunks read by byte range, for about 35 seconds a call: while done is false, call again with the same video_url and cursor set to nextCursor, within an hour\./);
+  assert.match(video.description, /PULL_FROM_URL lets TikTok download it, only from a host verified for the TikTok app\./);
+  assert.match(video.description, /Tell the person processing may take a few minutes; follow it with get_post_status\./);
   assert.match(video.inputSchema.properties.source.description, /sent in chunks, across calls with cursor.*only from a domain or URL prefix verified for the TikTok app/);
   assert.match(video.inputSchema.properties.cursor.description, /^nextCursor from the previous result, while done is false/);
   assert.equal(video.annotations.readOnlyHint, false);
   assert.equal(video.annotations.idempotentHint, false, 'a post without cursor makes a new post');
+
   const photos = tool('post_photos');
-  assert.match(photos.description, /TikTok has no upload for photos: it downloads them itself, only from a domain or URL prefix verified in the TikTok app's URL properties, and refuses photo URLs on any other host\./);
-  assert.match(photos.description, /without one, make a video of the photos and post it with post_video, whose FILE_UPLOAD needs no verification\./);
+  assert.match(photos.description, /First call get_creator_info and show the person the account, the photos and the texts \(theirs to edit\)\./);
+  assert.match(photos.description, /TikTok downloads the photos itself, only from a domain or URL prefix verified for the TikTok app, and refuses other hosts: without one, post a video of the photos with post_video\./);
   assert.match(photos.inputSchema.properties.image_urls.description, /on a domain or URL prefix verified for the TikTok app/);
-  for (const described of [video, photos]) assert.ok(described.description.length <= 1024);
+
+  // The person's choices: privacy has no default, everything else is off until they turn it on.
+  for (const described of [video, photos]) {
+    const { properties, required } = described.inputSchema;
+    assert.equal('default' in properties.privacy_level, false, `${described.name}: privacy_level has no default`);
+    assert.equal(properties.creator_nickname.type, 'string');
+    for (const name of ['allow_comment', 'disclose_commercial_content', 'your_brand', 'branded_content']) assert.equal(properties[name].default, false, `${described.name}.${name}`);
+    assert.ok(!required.includes('privacy_level'), 'refused in the call itself, so a cursor goes on without it');
+  }
+  for (const name of ['allow_duet', 'allow_stitch']) assert.equal(video.inputSchema.properties[name].default, false);
+
+  for (const inbox of [tool('send_video_to_inbox'), tool('send_photos_to_inbox')]) {
+    assert.match(inbox.description, /as a draft, and publishes nothing: TikTok notifies the creator, who finishes the post in the TikTok app/);
+    assert.match(inbox.description, /Tell the person to open the notification in the TikTok app to finish the post\.$/);
+    for (const name of ['privacy_level', 'creator_nickname', 'allow_comment', 'disclose_commercial_content', 'caption']) assert.equal(name in inbox.inputSchema.properties, false, `${inbox.name} takes no ${name}`);
+  }
+  for (const described of module.tools) assert.ok(described.description.length <= 1024, described.name);
 });
 
 test('get_post_status and get_profile read what they say', async () => {
@@ -550,6 +908,31 @@ test('get_post_status and get_profile read what they say', async () => {
   });
   await callTool(module, 'get_profile', { fields: ['display_name', 'follower_count'] }, ctx);
   assert.equal(fetch.calls[2].query.fields, 'display_name,follower_count');
+});
+
+test('get_profile names the fields that need another permission when TikTok refuses them', async () => {
+  const userInfo = 'GET https://open.tiktokapis.com/v2/user/info/';
+  const scoped = setup(tiktok({ overrides: { [userInfo]: () => jsonResponse(401, fixture(import.meta.url, 'error-401-scope.json')) } }));
+  const refused = await callTool(scoped.module, 'get_profile', { fields: ['display_name', 'username', 'follower_count'] }, scoped.ctx);
+  assert.equal(refused.isError, true);
+  assert.equal(
+    refused.payload.error,
+    'TikTok refused to read username and follower_count: they need the user.info.profile and user.info.stats permissions, which this '
+      + 'connection may not have (leave them out to read the open id, union id, display name and avatar; get_creator_info gives the '
+      + 'username too), or the token is no longer valid (HTTP 401). TikTok said: "The user did not authorize the scope required for '
+      + 'completing this request.".',
+  );
+
+  const missed = { error: { code: 'scope_permission_missed', message: 'Access token is invalid, some fields need additional scopes.', log_id: '20261207000000000000000000000001' } };
+  const stats = setup(tiktok({ overrides: { [userInfo]: () => jsonResponse(400, missed) } }));
+  const counts = await callTool(stats.module, 'get_profile', { fields: ['video_count', 'likes_count'] }, stats.ctx);
+  assert.match(counts.payload.error, /^TikTok refused to read video_count and likes_count: they need the user\.info\.stats permission, which this connection may not have \(leave them out to read the open id, union id, display name and avatar\), or the token is no longer valid \(HTTP 400\)\./);
+
+  const expired = setup(tiktok({ overrides: { [userInfo]: () => jsonResponse(401, fixture(import.meta.url, 'error-401.json')) } }));
+  const basic = await callTool(expired.module, 'get_profile', {}, expired.ctx);
+  assert.equal(basic.isError, true);
+  assert.doesNotMatch(basic.payload.error, /refused to read|permission/, 'basic fields need no other permission: a 401 is about the token');
+  assert.match(basic.payload.error, /\(HTTP 401\)/);
 });
 
 test('list_videos reads the creator\'s public videos by POST, trims them and pages on with TikTok\'s cursor', async () => {
@@ -599,44 +982,55 @@ test('get_videos reads videos by id and names the ones TikTok did not return', a
 
 test('api_get and api_request stay under /v2/', async () => {
   const { module, fetch, ctx } = setup(() => jsonResponse(200, { data: {}, error: { code: 'ok' } }));
-  const list = await callTool(module, 'api_request', { method: 'POST', path: '/v2/post/publish/inbox/video/init/', json: { source_info: { source: 'PULL_FROM_URL', video_url: VIDEO_URL } } }, ctx);
+  const list = await callTool(module, 'api_request', { method: 'POST', path: '/v2/video/list/', query: { fields: 'id' }, json: { max_count: 1 } }, ctx);
   assert.equal(list.isError, false, list.payload.error);
-  assert.equal(fetch.calls[0].url, 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/');
+  assert.equal(fetch.calls[0].url, 'https://open.tiktokapis.com/v2/video/list/?fields=id');
   const outside = await callTool(module, 'api_get', { path: '/oauth/token/' }, ctx);
   assert.match(outside.payload.error, /The path must start with \/v2\//);
   assert.equal(fetch.calls.length, 1);
 });
 
+test('api_request cannot post around the posting tools, however the path is spelled', async () => {
+  const { module, fetch, ctx } = setup(() => jsonResponse(200, { data: {}, error: { code: 'ok' } }));
+  const json = { post_info: { privacy_level: 'PUBLIC_TO_EVERYONE' }, source_info: { source: 'PULL_FROM_URL', video_url: VIDEO_URL } };
+  for (const path of [
+    '/v2/post/publish/video/init/',
+    '/v2/post/publish/inbox/video/init/',
+    '/v2/post/publish/content/init/',
+    '/v2/post/publish/creator_info/query/',
+    '/v2/Post/PUBLISH/video/init/',
+    '/v2/post%2Fpublish/video/init/',
+    '/v2/x/%2E%2E/post/publish/video/init/',
+    '/v2/x%2F..%2Fpost/publish/video/init/',
+    '/v2/post;x/publish/video/init/',
+    '/v2/post%5Cpublish/video/init/',
+  ]) {
+    const refused = await callTool(module, 'api_request', { method: 'POST', path, json }, ctx);
+    assert.equal(refused.isError, true, path);
+    assert.match(refused.payload.error, /^TikTok's posting endpoints \(\/v2\/post\/publish\/\) are reached only through their own tools: post_video and post_photos, which check a post against TikTok's posting rules and the person's choices/, path);
+  }
+  // Empty segments and whole URLs do not get past the path's own rules.
+  for (const path of ['/v2//post/publish/video/init/', 'https://open.tiktokapis.com/v2/post/publish/video/init/']) {
+    const refused = await callTool(module, 'api_request', { method: 'POST', path, json }, ctx);
+    assert.match(refused.payload.error, /^Invalid arguments for api_request: `path` does not have the expected format/, path);
+  }
+  assert.equal(fetch.calls.length, 0, 'nothing was sent');
+  const read = await callTool(module, 'api_get', { path: '/v2/user/info/', query: { fields: 'open_id' } }, ctx);
+  assert.equal(read.isError, false, read.payload.error);
+});
+
 test('log lines carry no token, caption or URL', async () => {
   const { module, ctx, logs } = setup(tiktok());
-  await callTool(module, 'post_video', { video_url: VIDEO_URL, caption: 'Secret caption', privacy_level: 'SELF_ONLY' }, ctx);
+  await callTool(module, 'post_video', { video_url: VIDEO_URL, caption: 'Secret caption', ...CHOSEN }, ctx);
   assert.ok(logs.length >= 5);
   for (const line of logs) {
     assert.doesNotMatch(line, new RegExp(TOKEN));
-    assert.doesNotMatch(line, /Secret|media\.example|upload_token/);
+    assert.doesNotMatch(line, /Secret|media\.example|upload_token|Acme/);
     assert.match(line, /^tiktok post_video (media )?(GET|POST|PUT) \d+ \d+ms$/);
   }
 });
 
 // ─── Large videos: chunks by byte range, across calls ───────────
-
-const BIG = 'https://media.example.com/big.mp4';
-const BIG_ARGS = { video_url: BIG, privacy_level: 'SELF_ONLY' };
-const PUT_KEY = 'PUT https://open-upload.tiktokapis.com/video/';
-const STATUS_KEY = 'POST https://open.tiktokapis.com/v2/post/publish/status/fetch/';
-const PUBLISH_ID = fileInit.data.publish_id;
-
-/** A video file: an MP4 header, then a different byte in each MiB, so every chunk is told apart. */
-function videoFile(size) {
-  const bytes = new Uint8Array(size);
-  for (let at = 0, block = 1; at < size; at += MB, block++) bytes.fill(block & 0xff, at, Math.min(size, at + MB));
-  bytes.set(mp4(12));
-  return bytes;
-}
-
-const sameBytes = (a, b) => Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(Buffer.from(b.buffer, b.byteOffset, b.byteLength));
-const pathsOf = (fetch) => fetch.calls.map((call) => `${call.method} ${call.path}`);
-const putRanges = (fetch) => fetch.calls.filter((call) => call.method === 'PUT').map((call) => call.headers['content-range']);
 
 /** A file server that answers a Range request with 206 and the part; `whole` answers 200 with the file, as through a host that drops Range. */
 function fileServer(file, { etag = '"v1"', whole = false } = {}) {
@@ -743,6 +1137,7 @@ test('post_video FILE_UPLOAD reads a large video chunk by chunk by byte range, h
   assert.equal(payload.published, true);
   assert.deepEqual(payload.postIds, ['7300000000000000099']);
   assert.equal(payload.bytes, file.length);
+  assert.equal(payload.durationSeconds, 10);
   assert.equal(payload.nextCursor, undefined);
 });
 
@@ -799,6 +1194,7 @@ test('a call sends chunks only while it has time, and the next call asks TikTok 
   assert.deepEqual(second.payload.postIds, ['7300000000000000099']);
   assert.equal(second.payload.bytes, file.length);
   assert.equal(second.payload.mode, 'DIRECT_POST');
+  assert.equal(second.payload.notice, PROCESSING_NOTICE);
   assert.equal(second.payload.nextCursor, undefined);
 
   // A cursor of a finished upload only follows the post.
@@ -832,7 +1228,7 @@ test('through a host that drops the Range header, the chunks come from the whole
   assert.equal(slow.server.reads.length, 4, 'one whole read a call');
 });
 
-test('a cursor goes on only with its own video_url, as a FILE_UPLOAD, from this tool', async () => {
+test('a cursor goes on only with its own video_url, as a FILE_UPLOAD, from the tool that started it', async () => {
   const file = videoFile(20 * MB);
   const post = timedPost(file, 30_000);
   const { payload } = await callTool(post.module, 'post_video', BIG_ARGS, post.ctx);
@@ -844,6 +1240,8 @@ test('a cursor goes on only with its own video_url, as a FILE_UPLOAD, from this 
   assert.equal(other.payload.error, 'The cursor belongs to a post of another video_url: give the video_url it started with, or leave cursor out to start a new post. Nothing was changed.');
   const pull = await callTool(post.module, 'post_video', { ...BIG_ARGS, source: 'PULL_FROM_URL', cursor }, post.ctx);
   assert.equal(pull.payload.error, 'A cursor goes on with a FILE_UPLOAD: leave source out, or set it to FILE_UPLOAD, when you pass cursor. Nothing was changed.');
+  const inbox = await callTool(post.module, 'send_video_to_inbox', { video_url: BIG, cursor }, post.ctx);
+  assert.match(inbox.payload.error, /The cursor is not valid for this tool/, 'a direct post is not finished as a draft');
 
   const state = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
   assert.equal(state.o, 10 * MB, 'the cursor holds the next byte');
@@ -1086,17 +1484,30 @@ test('an inbox draft goes in chunks across calls too', async () => {
   const file = videoFile(20 * MB);
   let post;
   post = timedPost(file, 30_000, { status: () => jsonResponse(200, statusOf(file, post.target, 'SEND_TO_USER_INBOX')) });
-  const first = await callTool(post.module, 'post_video', { video_url: BIG, post_mode: 'MEDIA_UPLOAD' }, post.ctx);
+  const first = await callTool(post.module, 'send_video_to_inbox', { video_url: BIG }, post.ctx);
   assert.equal(first.payload.done, false, first.payload.error);
   assert.equal(first.payload.mode, 'MEDIA_UPLOAD');
+  assert.match(first.payload.next, /^To go on, call send_video_to_inbox again with the same video_url and cursor set to nextCursor/, 'the tool that started it');
   assert.equal(post.fetch.calls.some((call) => call.path === '/v2/post/publish/creator_info/query/'), false);
   const init = post.fetch.calls.find((call) => call.path === '/v2/post/publish/inbox/video/init/');
   assert.deepEqual(init.json, { source_info: { source: 'FILE_UPLOAD', video_size: file.length, chunk_size: 10 * MB, total_chunk_count: 2 } });
-  const second = await callTool(post.module, 'post_video', { video_url: BIG, cursor: first.payload.nextCursor }, post.ctx);
+  const direct = await callTool(post.module, 'post_video', { ...BIG_ARGS, cursor: first.payload.nextCursor }, post.ctx);
+  assert.match(direct.payload.error, /The cursor is not valid for this tool/, 'a draft is not published by going on with post_video');
+  const second = await callTool(post.module, 'send_video_to_inbox', { video_url: BIG, cursor: first.payload.nextCursor }, post.ctx);
   assert.equal(second.payload.done, true, second.payload.error);
   assert.equal(second.payload.mode, 'MEDIA_UPLOAD');
   assert.equal(second.payload.sentToInbox, true);
   assert.equal(second.payload.published, false);
+  assert.equal(second.payload.notice, INBOX_NOTICE);
+});
+
+test('an unclear last chunk of a draft says to go on with the inbox tool', async () => {
+  const file = videoFile(20 * MB);
+  const unclearLast = (first) => (first === 10 * MB ? jsonResponse(503, {}) : undefined);
+  const blind = bigPost(file, { target: uploadTarget(file, { answer: unclearLast }), status: () => jsonResponse(500, { error: { code: 'internal_error', message: 'busy' } }) });
+  const unknown = await callTool(blind.module, 'send_video_to_inbox', { video_url: BIG }, blind.ctx);
+  assert.equal(unknown.payload.outcome, 'unknown');
+  assert.match(unknown.payload.error, /Calling send_video_to_inbox again with the same video_url and cursor "[A-Za-z0-9_-]+" is safe/);
 });
 
 test('upload log lines carry no token, no URL and no arguments', async () => {

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- `tiktok`: direct posts follow TikTok's Content Sharing Guidelines, which TikTok's audit of an app's posting checks. Breaking for callers of `post_video` and `post_photos`:
+  - `post_video` and `post_photos` only publish (Direct Post), and need `creator_nickname`, the account the person saw (its nickname or username, as `get_creator_info` gives it now), and `privacy_level`, which has no default and must be one of the creator's options. A post to another account than the one connected now is refused.
+  - `post_mode` is gone: drafts go to the creator's inbox with the new `send_video_to_inbox` and `send_photos_to_inbox`, which take the file (and a photo post's title and description) only and publish nothing.
+  - Interactions are off unless the person turns them on: `allow_comment`, `allow_duet` and `allow_stitch` (default false) replace `disable_comment`, `disable_duet` and `disable_stitch`, and one the creator turned off is refused instead of being sent off.
+  - Commercial content: `disclose_commercial_content`, `your_brand` ("Promotional content") and `branded_content` ("Paid partnership") replace `brand_organic_toggle` and `brand_content_toggle`. The disclosure needs one of them, they need the disclosure, and branded content cannot be `SELF_ONLY`; the result gives the post's `label`.
+  - A creator TikTok does not let post now (`spam_risk_too_many_posts`, `spam_risk_user_banned_from_posting`, `reached_active_user_cap`) gets "try again later" from the posting tools, and `get_creator_info` answers `canPost: false` with why instead of failing.
+  - A direct post's video is checked against the longest video the creator may post: its length is read from the MP4 or MOV movie header, or the WebM Info element, before the post is started (with at most two more byte-range reads for a header after the media data), and a video longer than the limit, or whose length cannot be read, is refused. PULL_FROM_URL direct posts now read the video's first MiB for this. The result gives `durationSeconds`.
+  - `get_creator_info` also gives `canPost` and TikTok's consent lines to show before posting (`consent`, `consentWithBrandedContent`), and every post result a `notice` to show the person (TikTok may take a few minutes to process a post; a draft is finished in the TikTok app).
+  - `api_request` refuses POST requests to `/v2/post/publish/`, however the path is spelled, so posts always go through the posting tools and their checks.
+- `tiktok`: a FILE_UPLOAD also sends to `open-upload-sg.tiktokapis.com`, the upload host TikTok gives some accounts. It was refused before, so their uploads failed with nothing posted.
+- `tiktok`: when TikTok refuses `get_profile` fields the connection's permissions do not cover (`username`, `bio_description`, `profile_deep_link` and `is_verified` need `user.info.profile`; the follower, following, likes and video counts `user.info.stats`), the error names those fields and their permission and says to leave them out. It gave only TikTok's 401 or 400 before.
+
 ## 0.2.7 (2026-12-07)
 
 - `youtube`: caption tracks. `upload_caption` adds a track in one language, with an optional name, from a caption file's URL (SubRip, WebVTT, SubViewer, TTML or SCC, up to 20 MB): the track's details and the file go to YouTube together in one request, and a file that is not captions is refused before YouTube is asked. `list_captions` lists a video's tracks. A track costs 400 quota units, so captions in 11 languages take 4,400 of the default 10,000 a day. Caption tracks need the `youtube.force-ssl` scope, which the setup steps now add: a token from before gets HTTP 403 on them, and a new sign-in grants it. `upload_video` and `update_video` take `localizations`, the title and description in other languages, next to the video's default language; `update_video` sends back the languages it is not given, since YouTube replaces the whole set, and `get_videos` names the languages a video has.
