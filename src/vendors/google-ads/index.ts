@@ -58,11 +58,13 @@ import {
   accessibleIds,
   ACCOUNT,
   ADS_ORIGIN,
+  adsErrors,
   compact,
   CURSOR,
   CUSTOMER_ID,
   chosenCustomer,
   digits,
+  errorDetails,
   ERRORS,
   LABEL,
   LOGIN_CUSTOMER_ID,
@@ -159,18 +161,7 @@ function defaultAssetName(url: string): string {
 
 /** Google's partial failure details: which operation failed and why. */
 function failuresOf(error: any): Record<string, unknown>[] | undefined {
-  const details: any[] = Array.isArray(error?.details) ? error.details : [];
-  const failures = details.flatMap((detail) => (Array.isArray(detail?.errors) ? detail.errors : [])).slice(0, 50).map((item: any) => {
-    const path: any[] = Array.isArray(item?.location?.fieldPathElements) ? item.location.fieldPathElements : [];
-    const indexed = path.find((element) => typeof element?.index === 'number');
-    const code = item?.errorCode && typeof item.errorCode === 'object' ? Object.entries(item.errorCode)[0] : undefined;
-    return compact({
-      operation: indexed?.index,
-      message: typeof item?.message === 'string' ? truncate(item.message, 300) : undefined,
-      error_code: code ? `${snake(String(code[0]))}: ${String(code[1])}` : undefined,
-      field: path.length ? path.map((element) => `${element?.fieldName}${typeof element?.index === 'number' ? `[${element.index}]` : ''}`).join('.') : undefined,
-    });
-  });
+  const failures = adsErrors(error, 50);
   if (!failures.length && typeof error?.message === 'string') return [{ message: truncate(error.message, 300) }];
   return failures.length ? failures : undefined;
 }
@@ -344,6 +335,8 @@ const connector = defineConnector({
   // No developer-token header: Google ignores it since 2026-09-09 and will refuse it in a later major version.
   // The login-customer-id goes on each Google Ads request (loginFor), never to the Data Manager API.
   authHeaders: (credentials) => ({ authorization: `Bearer ${credentials['access_token']}` }),
+  // Every refused request names Google's errors: code, message and field, which its top message leaves out.
+  errorDetails,
   tools: [
     {
       name: 'list_customers',
@@ -481,8 +474,10 @@ const connector = defineConnector({
         'Creates, updates or removes resources of one account in one atomic request (GoogleAdsService.Mutate): campaign budgets, campaigns, '
         + 'ad groups, ads, keywords and other criteria, assets and their links, user lists, conversion actions, bidding strategies, shared sets '
         + 'and more. Each operation is e.g. {"campaignOperation": {"update": {"resourceName": "customers/1234567890/campaigns/111", "status": '
-        + '"PAUSED"}, "updateMask": "status"}}; new resources can refer to each other by negative IDs. validate_only checks without changing '
-        + 'anything. Sent once, never retried.',
+        + '"PAUSED"}, "updateMask": "status"}}; new resources can refer to each other by negative IDs. Every new campaign needs the '
+        + 'advertiser\'s EU political ads declaration, "containsEuPoliticalAdvertising": "DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING", or '
+        + '"CONTAINS_EU_POLITICAL_ADVERTISING" for political ads (the campaign then does not serve in the EU). validate_only checks without '
+        + 'changing anything. Sent once, never retried.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -496,7 +491,11 @@ const connector = defineConnector({
             description:
               'MutateOperation objects in the API\'s JSON (camelCase), e.g. campaignBudgetOperation, campaignOperation, adGroupOperation, '
               + 'adGroupAdOperation, adGroupCriterionOperation, campaignCriterionOperation, assetOperation, campaignAssetOperation, '
-              + 'userListOperation, conversionActionOperation. Money is in micros; new campaigns are best created PAUSED.',
+              + 'userListOperation, conversionActionOperation. Money is in micros; new campaigns are best created PAUSED, with '
+              + 'containsEuPoliticalAdvertising set. While a campaign of the account has no declaration '
+              + '(campaign.missing_eu_political_advertising_declaration = true in search), Google Ads refuses the account\'s campaign '
+              + 'management changes with EU_POLITICAL_ADVERTISING_DECLARATION_REQUIRED, except an update that sets only '
+              + 'containsEuPoliticalAdvertising (updateMask "containsEuPoliticalAdvertising").',
           },
           partial_failure: { type: 'boolean', description: 'Apply the valid operations even if others fail (default false: all or nothing).' },
           validate_only: { type: 'boolean', description: 'Check the operations and change nothing.' },

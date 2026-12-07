@@ -1,5 +1,6 @@
 // What the Google Ads tools share: the API version, the account argument and
-// its lock, error sentences, and the GAQL search request.
+// its lock, error sentences and Google's error details, and the GAQL search
+// request.
 
 import { requireAccounts, truncate, type ToolHelpers } from '../../core/index.js';
 
@@ -31,6 +32,75 @@ export const SEARCH_ERRORS = {
   ...ERRORS,
   400: `Google Ads did not accept the query: check the GAQL syntax, the field names (snake_case, e.g. metrics.cost_micros) and that the fields can be selected together FROM that resource (api_get /${VERSION}/googleAdsFields/<field> tells whether a field exists and what it can be selected with)`,
 };
+
+/** The most errors a failure lists, and about the most characters they take. */
+const MAX_LISTED_ERRORS = 10;
+const LISTED_ERRORS_CHARS = 3000;
+
+/**
+ * Each Google Ads error of a google.rpc.Status (an error reply's `error`, or a
+ * mutate's partialFailureError), at most `max`: the operation it is about,
+ * Google's message, the error code (`field_error: REQUIRED`) and the field
+ * path. The value that failed, which Google echoes as the error's trigger, is
+ * left out.
+ */
+export function adsErrors(status: any, max: number): Record<string, unknown>[] {
+  const details: any[] = Array.isArray(status?.details) ? status.details : [];
+  return details.flatMap((detail) => (Array.isArray(detail?.errors) ? detail.errors : [])).slice(0, max).map((item: any) => {
+    const path: any[] = Array.isArray(item?.location?.fieldPathElements) ? item.location.fieldPathElements : [];
+    const indexed = path.find((element) => typeof element?.index === 'number');
+    const code = item?.errorCode && typeof item.errorCode === 'object' ? Object.entries(item.errorCode)[0] : undefined;
+    return compact({
+      operation: indexed?.index,
+      message: typeof item?.message === 'string' ? truncate(item.message, 300) : undefined,
+      error_code: code ? `${snake(String(code[0]))}: ${String(code[1])}` : undefined,
+      field: path.length ? truncate(path.map((element) => `${element?.fieldName}${typeof element?.index === 'number' ? `[${element.index}]` : ''}`).join('.'), 300) : undefined,
+    });
+  });
+}
+
+/** Each field a google.rpc.BadRequest detail names (the Data Manager API's errors), at most `max`, shaped like adsErrors. */
+function fieldViolations(status: any, max: number): Record<string, unknown>[] {
+  const details: any[] = Array.isArray(status?.details) ? status.details : [];
+  return details.flatMap((detail) => (Array.isArray(detail?.fieldViolations) ? detail.fieldViolations : [])).slice(0, max).map((item: any) => compact({
+    message: typeof item?.description === 'string' ? truncate(item.description, 300) : undefined,
+    error_code: typeof item?.reason === 'string' ? truncate(item.reason, 100) : undefined,
+    field: typeof item?.field === 'string' ? truncate(item.field, 300) : undefined,
+  }));
+}
+
+/** One error in words: "<field>: <message> (<code>)". */
+function describeError(error: Record<string, unknown>): string {
+  const field = typeof error['field'] === 'string' ? error['field'] : '';
+  const message = typeof error['message'] === 'string' ? error['message'].replace(/[.!?。]+$/u, '') : '';
+  const code = typeof error['error_code'] === 'string' ? error['error_code'] : '';
+  const text = [field, message].filter(Boolean).join(': ');
+  return code ? (text ? `${text} (${code})` : code) : text;
+}
+
+/**
+ * The connector's errorDetails: what a Google error reply says beyond its
+ * message, which for a refused request is often only "Request contains an
+ * invalid argument". Each Google Ads error's field path, message and code
+ * (GoogleAdsFailure), or each field the Data Manager API names (BadRequest):
+ * "Error: <field>: <message> (<code>)." Nothing else of the reply.
+ */
+export function errorDetails(data: unknown): string | undefined {
+  const status = (data as { error?: unknown } | null)?.error;
+  if (!status || typeof status !== 'object') return undefined;
+  const errors = [...adsErrors(status, Infinity), ...fieldViolations(status, Infinity)].map(describeError).filter(Boolean);
+  if (!errors.length) return undefined;
+  if (errors.length === 1) return `Error: ${errors[0]}.`;
+  const listed: string[] = [];
+  let chars = 0;
+  for (const error of errors) {
+    if (listed.length === MAX_LISTED_ERRORS || (listed.length && chars + error.length > LISTED_ERRORS_CHARS)) break;
+    listed.push(`(${listed.length + 1}) ${error}`);
+    chars += error.length;
+  }
+  const more = errors.length - listed.length;
+  return `Errors: ${listed.join('; ')}${more ? `; and ${more} more` : ''}.`;
+}
 
 export function compact(value: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined && item !== null && item !== ''));

@@ -694,3 +694,63 @@ test('an origin field the call goes ahead without may be empty, and then gives n
   assert.equal(empty.payload.error, 'read_site failed unexpectedly.');
   assert.equal(fetch.calls.length, 2);
 });
+
+/** A connector whose errorDetails reads `details` out of an error reply; read_x reads, write_x creates. */
+function detailedConnector(errorDetails, errors) {
+  return defineConnector({
+    vendor: 'acme',
+    label: 'Acme',
+    origins: ['https://api.acme.test'],
+    credentials: ['api_key'],
+    authHeaders: (credentials) => ({ authorization: `Bearer ${credentials.api_key}` }),
+    errorDetails,
+    tools: [
+      { name: 'read_x', kind: 'read', title: 'Read', description: 'Reads.', inputSchema: READ_SCHEMA, run: (args, h) => h.api({ path: '/things/1', ...(errors ? { errors } : {}) }) },
+      { name: 'write_x', kind: 'create', check: 'read_x', title: 'Write', description: 'Writes.', inputSchema: READ_SCHEMA, run: (args, h) => h.api({ method: 'POST', path: '/things', json: {}, write: true }) },
+    ],
+  });
+}
+
+test('a connector\'s errorDetails follow the vendor\'s words in its errors, as one bounded line', async () => {
+  const listed = (data) => (Array.isArray(data?.details) && data.details.length ? `Errors: ${data.details.join('; ')}.` : undefined);
+  const answer = (status, body, headers) => makeContext({ credentials: { api_key: 'k-secret' }, fetch: fakeFetch(() => jsonResponse(status, body, headers)) }).ctx;
+  const body = { message: 'Bad input.', details: ['name: missing (REQUIRED)', 'size: too big'] };
+
+  const plain = await callTool(detailedConnector(listed), 'read_x', {}, answer(400, body));
+  assert.equal(plain.payload.error, 'Acme rejected the request (HTTP 400): Bad input. Errors: name: missing (REQUIRED); size: too big.');
+  const custom = await callTool(detailedConnector(listed, { 400: 'Acme did not take the thing.' }), 'read_x', {}, answer(400, body));
+  assert.equal(custom.payload.error, 'Acme did not take the thing (HTTP 400). Acme said: "Bad input.". Errors: name: missing (REQUIRED); size: too big.');
+  const written = await callTool(detailedConnector(listed), 'write_x', {}, answer(422, body));
+  assert.equal(written.payload.error, 'Acme rejected the request (HTTP 422): Bad input. Errors: name: missing (REQUIRED); size: too big. Nothing was changed.');
+  const expired = await callTool(detailedConnector(listed), 'read_x', {}, answer(401, { message: 'Expired', details: ['token_expired'] }));
+  assert.match(expired.payload.error, /^Acme rejected the credentials \(HTTP 401\): Expired\. Errors: token_expired\. Check that the /);
+  const limited = await callTool(detailedConnector(listed), 'write_x', {}, answer(429, { details: ['daily quota'] }, { 'retry-after': '5' }));
+  assert.equal(limited.payload.error, 'Acme rate limit reached (HTTP 429). Errors: daily quota. Nothing was changed. Retry after 5 seconds.');
+  const down = await callTool(detailedConnector(listed), 'read_x', {}, answer(503, { message: 'Down', details: ['backend'] }));
+  assert.equal(down.payload.error, 'Acme had a server error (HTTP 503): Down. Errors: backend. Try again later.');
+  // An unclear write says only what is known about the outcome.
+  const unclear = await callTool(detailedConnector(listed), 'write_x', {}, answer(500, { message: 'Oops', details: ['internal'] }));
+  assert.equal(unclear.payload.outcome, 'unknown');
+  assert.doesNotMatch(unclear.payload.error, /internal/);
+
+  // One line, no control characters, at most MAX_ERROR_DETAILS code points.
+  const broken = await callTool(detailedConnector(() => 'Errors:\n\tfirst\u0000\r\nsecond.'), 'read_x', {}, answer(400, {}));
+  assert.equal(broken.payload.error, 'Acme rejected the request (HTTP 400). Errors: first second.');
+  const long = await callTool(detailedConnector(() => `Errors: ${'x'.repeat(core.MAX_ERROR_DETAILS * 2)}.`), 'read_x', {}, answer(400, {}));
+  const tail = long.payload.error.slice('Acme rejected the request (HTTP 400). '.length);
+  assert.equal(Array.from(tail).length, core.MAX_ERROR_DETAILS);
+  assert.ok(tail.endsWith('…'));
+
+  // Nothing to add, a reader that is not text, or one that throws: the error goes without details, and the log names no secret.
+  const none = await callTool(detailedConnector(listed), 'read_x', {}, answer(404, { message: 'No such thing' }));
+  assert.equal(none.payload.error, 'Acme found nothing there (HTTP 404): No such thing.');
+  const odd = await callTool(detailedConnector(() => ({ text: 'not a string' })), 'read_x', {}, answer(403, { message: 'Denied' }));
+  assert.equal(odd.payload.error, 'Acme refused the request (HTTP 403): Denied.');
+  const { ctx, logs } = makeContext({ credentials: { api_key: 'k-secret' }, fetch: fakeFetch(() => jsonResponse(400, { message: 'Bad input.' })) });
+  const thrown = await callTool(detailedConnector(() => {
+    throw new Error('k-secret Bad input.');
+  }), 'write_x', {}, ctx);
+  assert.equal(thrown.payload.error, 'Acme rejected the request (HTTP 400): Bad input. Nothing was changed.');
+  assert.ok(logs.includes('acme write_x error details failed'));
+  assert.doesNotMatch(logs.join('\n'), /k-secret|Bad input/);
+});

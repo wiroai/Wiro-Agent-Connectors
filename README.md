@@ -499,7 +499,7 @@ Every tool carries honest MCP annotations, derived from what it does: a read too
 | --- | --- | --- |
 | `list_customers` | read | The Google Ads accounts the Google account can open, with client accounts of managers, status, currency, time zone and login ID; the chosen ones are marked `selected: true`. The `customers` picker's list. |
 | `search` | read | A GAQL query on one account. Rows come back flat, named like the query's fields (`metrics.cost_micros`); money is in micros. Sent by POST, changes nothing. |
-| `mutate` | write | Creates, updates or removes resources in one atomic request (GoogleAdsService.Mutate), with optional partial failure and `validate_only`. Sent once, never retried. |
+| `mutate` | write | Creates, updates or removes resources in one atomic request (GoogleAdsService.Mutate), with optional partial failure and `validate_only`. Every new campaign needs `containsEuPoliticalAdvertising`. Sent once, never retried. |
 | `upload_image_asset` | create | Downloads a JPEG, PNG or GIF from a public https URL (up to 5,120 KB) and creates an image asset. |
 | `generate_keyword_ideas` | read | Keyword Planner ideas from keywords, a URL, both, or a site, with average monthly searches, competition and top-of-page bids. |
 | `upload_customer_match` | write | Adds people to or removes them from a Customer Match list by email or phone through the Google Ads API: normalized and hashed with SHA-256 in the connector, then an offline user data job is created, filled and run. Only for projects Google allowlisted; `add_audience_members` and `remove_audience_members` work for every project. |

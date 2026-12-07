@@ -401,6 +401,88 @@ test('mutate reports partial failures with the operation and field, and validate
   assert.match(failed.payload.error, /server error/);
 });
 
+test('a validate-only campaign without the EU political ads declaration: the error names the field, Google\'s message and the code', async () => {
+  const { module, fetch, ctx, logs } = setup(direct(() => jsonResponse(400, fixture(import.meta.url, 'error-eu-political-declaration.json'))));
+  const operations = [
+    { campaignBudgetOperation: { create: { resourceName: `customers/${CUSTOMER}/campaignBudgets/-1`, name: 'Shoes budget', amountMicros: '20000000', deliveryMethod: 'STANDARD', explicitlyShared: false } } },
+    { campaignOperation: { create: { resourceName: `customers/${CUSTOMER}/campaigns/-2`, name: 'Shoes - Search', status: 'PAUSED', advertisingChannelType: 'SEARCH', campaignBudget: `customers/${CUSTOMER}/campaignBudgets/-1`, manualCpc: {}, networkSettings: { targetGoogleSearch: true } } } },
+  ];
+  const { payload, isError } = await callTool(module, 'mutate', { customer_id: CUSTOMER, validate_only: true, operations }, ctx);
+  assert.equal(isError, true);
+  assert.equal(sent(fetch).length, 1);
+  assert.equal(sent(fetch)[0].json.validateOnly, true);
+  assert.equal(payload.status, 400);
+  assert.equal(payload.outcome, undefined);
+  assert.equal(
+    payload.error,
+    'Google Ads rejected the operations: check the field names (camelCase), resource names, enum values and text limits (headlines 30 characters, '
+      + 'descriptions 90, paths 15); validate_only: true checks operations without changing anything (HTTP 400). Google Ads said: "Request contains '
+      + 'an invalid argument.". Error: mutate_operations[1].campaign_operation.create.contains_eu_political_advertising: The required field was not '
+      + 'present (field_error: REQUIRED). Nothing was changed.',
+  );
+  assert.doesNotMatch(JSON.stringify(payload), /ya29|Xy3kExampleRequest6/);
+  assert.doesNotMatch(logs.join('\n'), /ya29|contains_eu|required field|1112223333/);
+});
+
+test('Google\'s errors: up to ten in order with the number of the rest, without the values that failed, for every tool and status', async () => {
+  const keyword = (index) => ({
+    errorCode: { stringLengthError: 'TOO_LONG' },
+    message: 'Too long.',
+    trigger: { stringValue: `private keyword text ${index}` },
+    location: { fieldPathElements: [{ fieldName: 'mutate_operations', index }, { fieldName: 'ad_group_criterion_operation' }, { fieldName: 'create' }, { fieldName: 'keyword' }, { fieldName: 'text' }] },
+  });
+  const undeclared = {
+    errorCode: { mutateError: 'EU_POLITICAL_ADVERTISING_DECLARATION_REQUIRED' },
+    message: 'The account has campaigns without the EU political advertising declaration.',
+  };
+  const failure = (status, errors) => ({
+    error: {
+      code: status,
+      message: 'Request contains an invalid argument.',
+      status: 'INVALID_ARGUMENT',
+      details: [{ '@type': 'type.googleapis.com/google.ads.googleads.v26.errors.GoogleAdsFailure', errors, requestId: 'Xy3kExampleRequest7' }],
+    },
+  });
+  const many = setup(direct(() => jsonResponse(400, failure(400, [undeclared, ...Array.from({ length: 12 }, (_, index) => keyword(index))]))));
+  const operations = Array.from({ length: 12 }, () => ({ adGroupCriterionOperation: { create: {} } }));
+  const { payload } = await callTool(many.module, 'mutate', { customer_id: CUSTOMER, operations }, many.ctx);
+  assert.match(payload.error, / Errors: \(1\) The account has campaigns without the EU political advertising declaration \(mutate_error: EU_POLITICAL_ADVERTISING_DECLARATION_REQUIRED\); \(2\) mutate_operations\[0\]\.ad_group_criterion_operation\.create\.keyword\.text: Too long \(string_length_error: TOO_LONG\); \(3\) mutate_operations\[1\]\./);
+  assert.match(payload.error, /; \(10\) mutate_operations\[8\]\.ad_group_criterion_operation\.create\.keyword\.text: Too long \(string_length_error: TOO_LONG\); and 3 more\. Nothing was changed\.$/);
+  assert.doesNotMatch(payload.error, /\(11\)|private keyword text|Xy3kExampleRequest7/);
+
+  // Every tool's failure carries them, reads and the generic tools included, and so does a rate limit.
+  const query = setup(direct(() => jsonResponse(400, fixture(import.meta.url, 'error-invalid-argument.json'))));
+  const searched = await callTool(query.module, 'search', { customer_id: CUSTOMER, query: 'SELECT campaign.nme FROM campaign' }, query.ctx);
+  assert.match(searched.payload.error, /Google Ads said: "Request contains an invalid argument\."\. Error: Unrecognized field in the query: 'campaign\.nme' \(query_error: UNRECOGNIZED_FIELD\)\.$/);
+  const generic = setup(direct(() => jsonResponse(400, failure(400, [keyword(0)]))));
+  const posted = await callTool(generic.module, 'api_request', { method: 'POST', path: `/v26/customers/${CUSTOMER}/adGroupCriteria:mutate`, json: { operations: [{ create: {} }] } }, generic.ctx);
+  assert.match(posted.payload.error, /Error: mutate_operations\[0\]\.ad_group_criterion_operation\.create\.keyword\.text: Too long \(string_length_error: TOO_LONG\)\. Nothing was changed\.$/);
+  const quota = { errorCode: { quotaError: 'RESOURCE_EXHAUSTED' }, message: 'Too many requests. Retry in 30 seconds.' };
+  const limited = setup(direct(() => jsonResponse(429, failure(429, [quota]), { 'retry-after': '30' })));
+  const busy = await callTool(limited.module, 'search', { customer_id: CUSTOMER, query: QUERY }, limited.ctx);
+  assert.equal(busy.payload.error, 'Google Ads rate limit reached (HTTP 429). Error: Too many requests. Retry in 30 seconds (quota_error: RESOURCE_EXHAUSTED). Retry after 30 seconds.');
+  assert.equal(busy.payload.retryAfter, 30);
+
+  // A reply without Google's details, or one that is not JSON, keeps the message alone.
+  const plainReply = setup(direct(() => jsonResponse(400, { error: { code: 400, message: 'Request contains an invalid argument.', status: 'INVALID_ARGUMENT' } })));
+  const bare = await callTool(plainReply.module, 'mutate', { customer_id: CUSTOMER, operations: [{ campaignOperation: {} }] }, plainReply.ctx);
+  assert.match(bare.payload.error, /Google Ads said: "Request contains an invalid argument\."\. Nothing was changed\.$/);
+  const gateway = setup(direct(() => textResponse(400, 'Bad Request')));
+  const text = await callTool(gateway.module, 'mutate', { customer_id: CUSTOMER, operations: [{ campaignOperation: {} }] }, gateway.ctx);
+  assert.match(text.payload.error, /Google Ads said: "Bad Request"\. Nothing was changed\.$/);
+});
+
+test('mutate asks for the EU political advertising declaration on every new campaign, and says how an undeclared one gets it', () => {
+  const { module } = loadModuleFor(import.meta.url);
+  const mutate = module.tools.find((tool) => tool.name === 'mutate');
+  assert.match(mutate.description, /Every new campaign needs the advertiser's EU political ads declaration, "containsEuPoliticalAdvertising": "DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING", or "CONTAINS_EU_POLITICAL_ADVERTISING" for political ads \(the campaign then does not serve in the EU\)\./);
+  assert.ok(mutate.description.length <= 1024);
+  const operations = mutate.inputSchema.properties.operations.description;
+  assert.match(operations, /new campaigns are best created PAUSED, with containsEuPoliticalAdvertising set/);
+  assert.match(operations, /campaign\.missing_eu_political_advertising_declaration = true in search/);
+  assert.match(operations, /EU_POLITICAL_ADVERTISING_DECLARATION_REQUIRED, except an update that sets only containsEuPoliticalAdvertising \(updateMask "containsEuPoliticalAdvertising"\)/);
+});
+
 test('mutate and the other writes report an unclear outcome once, with search as the check', async () => {
   const broken = setup(direct(() => jsonResponse(500, { error: { code: 500, message: 'Internal error encountered.', status: 'INTERNAL' } })));
   const unknown = await callTool(broken.module, 'mutate', { customer_id: CUSTOMER, operations: [{ campaignOperation: {} }] }, broken.ctx);
@@ -536,7 +618,7 @@ test('a Customer Match job Google Ads refuses points to the Data Manager tools',
   const { payload } = await callTool(module, 'upload_customer_match', { customer_id: CUSTOMER, user_list: '12345', emails: ['a@example.com'] }, ctx);
   assert.match(payload.error, /Google Ads refused the Customer Match job: since April 2026 .*CUSTOMER_NOT_ALLOWLISTED_FOR_THIS_FEATURE/);
   assert.match(payload.error, /add_audience_members and remove_audience_members send the same people through Google's Data Manager API/);
-  assert.match(payload.error, /\(HTTP 403\)\. Google Ads said: "The caller does not have permission"\. Nothing was changed\./);
+  assert.match(payload.error, /\(HTTP 403\)\. Google Ads said: "The caller does not have permission"\. Error: Customer is not allowlisted for accessing this feature \(not_allowlisted_error: CUSTOMER_NOT_ALLOWLISTED_FOR_THIS_FEATURE\)\. Nothing was changed\./);
   assert.equal(payload.outcome, undefined);
   assert.equal(sent(fetch).length, 1, 'no job, so nothing was added');
 });
@@ -820,6 +902,9 @@ test('Data Manager errors: the scope and API sentence, the vendor\'s words, 400 
   const rejected = await callTool(invalid.module, 'upload_conversions', { customer_id: CUSTOMER, conversion_action: '987654321', conversions: [{ conversion_time: '2026-11-20T14:05:00Z', gclid: 'G1' }] }, invalid.ctx);
   assert.match(rejected.payload.error, /Google did not accept the conversions: the conversion action must be one of this account whose source is Website \(Import from clicks\)/);
   assert.match(rejected.payload.error, /There was a problem with the request/);
+  // The field Google names comes with it; the request ID of its other detail does not.
+  assert.match(rejected.payload.error, /\. Error: destinations\[0\]\.product_destination_id: The destination is not a Customer Match list \(INVALID_DESTINATION\)\. Nothing was changed\.$/);
+  assert.doesNotMatch(rejected.payload.error, /t-a8896317/);
 
   const limited = setup(direct(() => jsonResponse(429, { error: { code: 429, message: 'Quota exceeded for quota metric \'Ingestion mutate requests\'.', status: 'RESOURCE_EXHAUSTED' } }, { 'retry-after': '60' })));
   const quota = await callTool(limited.module, 'remove_audience_members', { customer_id: CUSTOMER, user_list: '12345', emails: ['a@example.com'] }, limited.ctx);
@@ -890,7 +975,7 @@ test('api_request: click conversions and Customer Match jobs Google Ads refuses 
   const { module, fetch, ctx } = setup(direct(() => jsonResponse(403, fixture(import.meta.url, 'error-not-allowlisted.json'))));
   const clicks = await callTool(module, 'api_request', { method: 'POST', path: `/v26/customers/${CUSTOMER}:uploadClickConversions`, json: { conversions: [], partialFailure: true } }, ctx);
   assert.match(clicks.payload.error, /Google Ads refused the click conversions: since June 15, 2026 .*CUSTOMER_NOT_ALLOWLISTED_FOR_THIS_FEATURE.*upload_conversions sends them through Google's Data Manager API/);
-  assert.match(clicks.payload.error, /\(HTTP 403\)\. Google Ads said: "The caller does not have permission"\. Nothing was changed\./);
+  assert.match(clicks.payload.error, /\(HTTP 403\)\. Google Ads said: "The caller does not have permission"\. Error: Customer is not allowlisted for accessing this feature \(not_allowlisted_error: CUSTOMER_NOT_ALLOWLISTED_FOR_THIS_FEATURE\)\. Nothing was changed\./);
   const job = await callTool(module, 'api_request', { method: 'POST', path: `/v26/customers/${CUSTOMER}/offlineUserDataJobs:create`, json: { job: {} } }, ctx);
   assert.match(job.payload.error, /Google Ads refused the Customer Match upload: since April 2026/);
   const other = await callTool(module, 'api_request', { method: 'POST', path: `/v26/customers/${CUSTOMER}/campaigns:mutate`, json: { operations: [] } }, ctx);
