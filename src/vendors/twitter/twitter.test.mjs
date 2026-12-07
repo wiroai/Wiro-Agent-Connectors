@@ -179,7 +179,139 @@ test('upload_media sends a video in 4 MB segments and follows its processing unt
   assert.equal(statuses.length, 2);
   assert.deepEqual(statuses[0].query, { command: 'STATUS', media_id: MEDIA_ID });
   assert.equal(fetch.calls.at(-1).path, '/2/media/metadata', 'alt text once processing is done');
-  assert.deepEqual(payload, { mediaId: MEDIA_ID, mediaKey: '7_1880028106020515840', type: 'video/mp4', category: 'tweet_video', bytes: 5 * MB, state: 'succeeded', ready: true });
+  assert.deepEqual(payload, { done: true, mediaId: MEDIA_ID, mediaKey: '7_1880028106020515840', type: 'video/mp4', category: 'tweet_video', bytes: 5 * MB, state: 'succeeded', ready: true });
+});
+
+/** A file server that honours byte ranges and records them. */
+function rangeServer(file) {
+  const reads = [];
+  const handler = (request) => {
+    reads.push(request.headers.range);
+    const match = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range ?? '');
+    if (!match) return bytesResponse(200, file, { 'content-type': 'video/mp4', etag: '"v1"' });
+    const start = Number(match[1]);
+    const end = Math.min(Number(match[2]), file.length - 1);
+    return bytesResponse(206, file.slice(start, end + 1), { 'content-type': 'video/mp4', 'content-range': `bytes ${start}-${end}/${file.length}`, etag: '"v1"' });
+  };
+  return { reads, handler };
+}
+
+function patterned(size) {
+  const bytes = mp4(size);
+  for (let index = 12; index < size; index++) bytes[index] = index % 251;
+  return bytes;
+}
+
+test('upload_media reads the file by byte range, a segment just before it is sent, and goes on across calls with the cursor', async () => {
+  const video = patterned(10 * MB);
+  const server = rangeServer(video);
+  const appended = [];
+  let slow;
+  slow = setup(x({
+    finalize: finalizeVideo,
+    statuses: [succeeded],
+    overrides: {
+      'GET https://media.example.com/clip.mp4': server.handler,
+      [`POST https://api.x.com/2/media/upload/${MEDIA_ID}/append`]: (request) => {
+        appended.push(request.json.segment_index);
+        slow.advance(12_000);
+        return new Response(null, { status: 204 });
+      },
+    },
+  }));
+  const { module, fetch, ctx } = slow;
+  // Each segment takes 12 s: a second still fits 35 s (12 s + 1.5 x 12 s), a third would not (24 s + 18 s).
+  const first = await callTool(module, 'upload_media', { url: 'https://media.example.com/clip.mp4', alt_text: 'A demo' }, ctx);
+  assert.equal(first.isError, false, first.payload.error);
+  assert.deepEqual({ ...first.payload, nextCursor: undefined, next: undefined }, {
+    done: false,
+    mediaId: MEDIA_ID,
+    segmentsSent: 2,
+    segmentsTotal: 3,
+    bytesSent: 8 * MB,
+    bytesTotal: 10 * MB,
+    nextCursor: undefined,
+    next: undefined,
+  });
+  assert.match(first.payload.next, /^To go on, call upload_media again with the same url and cursor set to this nextCursor, until done is true/);
+  assert.deepEqual(server.reads, ['bytes=0-4194303', 'bytes=4194304-8388607']);
+  assert.deepEqual(fetch.calls.find((call) => call.path === '/2/media/upload/initialize').json, { media_type: 'video/mp4', total_bytes: 10 * MB, media_category: 'tweet_video' });
+  assert.equal(fetch.calls.some((call) => call.path.endsWith('/finalize')), false);
+
+  const second = await callTool(module, 'upload_media', { url: 'https://media.example.com/clip.mp4', alt_text: 'A demo', cursor: first.payload.nextCursor }, ctx);
+  assert.equal(second.isError, false, second.payload.error);
+  assert.deepEqual(server.reads.slice(2), ['bytes=8388608-10485759'], 'only the last segment was read');
+  assert.deepEqual(appended, [0, 1, 2], 'no segment went twice');
+  const segments = fetch.calls.filter((call) => call.path.endsWith('/append'));
+  for (const [index, call] of segments.entries()) {
+    const expected = video.subarray(index * 4 * MB, Math.min((index + 1) * 4 * MB, video.length));
+    assert.equal(Buffer.compare(Buffer.from(call.json.media, 'base64'), Buffer.from(expected)), 0, `segment ${index} carries its own bytes`);
+  }
+  assert.equal(fetch.calls.filter((call) => call.path === '/2/media/upload/initialize').length, 1, 'one upload, started once');
+  assert.equal(fetch.calls.at(-1).path, '/2/media/metadata', 'the alt text goes once the video is ready');
+  assert.deepEqual(second.payload, { done: true, mediaId: MEDIA_ID, mediaKey: '7_1880028106020515840', type: 'video/mp4', category: 'tweet_video', bytes: 10 * MB, state: 'succeeded', ready: true });
+
+  const elsewhere = await callTool(module, 'upload_media', { url: 'https://media.example.com/other.mp4', cursor: first.payload.nextCursor }, ctx);
+  assert.match(elsewhere.payload.error, /The cursor belongs to an upload of another url/);
+});
+
+test('a segment X does not take for a rate limit stops the call with the cursor, and the next call sends it again', async () => {
+  const video = patterned(10 * MB);
+  const server = rangeServer(video);
+  let refused = 0;
+  const { module, fetch, ctx } = setup(x({
+    finalize: finalizeImage,
+    overrides: {
+      'GET https://media.example.com/clip.mp4': server.handler,
+      [`POST https://api.x.com/2/media/upload/${MEDIA_ID}/append`]: (request) => (request.json.segment_index === 1 && refused++ === 0
+        ? jsonResponse(429, { title: 'Too Many Requests', detail: 'Too Many Requests', status: 429 }, { 'retry-after': '60' })
+        : new Response(null, { status: 204 })),
+    },
+  }));
+  const first = await callTool(module, 'upload_media', { url: 'https://media.example.com/clip.mp4' }, ctx);
+  assert.equal(first.isError, false, first.payload.error);
+  assert.equal(first.payload.segmentsSent, 1);
+  assert.equal(first.payload.stopped, 'X did not take segment 2 of 3 of the file: X rate limit reached (HTTP 429). Retry after 60 seconds.');
+  assert.equal(first.payload.retryAfter, 60);
+  assert.match(first.payload.next, /^Deal with what stopped says first \(wait 60 seconds\), then call upload_media again/);
+
+  const second = await callTool(module, 'upload_media', { url: 'https://media.example.com/clip.mp4', cursor: first.payload.nextCursor }, ctx);
+  assert.equal(second.payload.done, true, second.payload.error);
+  assert.deepEqual(fetch.calls.filter((call) => call.path.endsWith('/append')).map((call) => call.json.segment_index), [0, 1, 1, 2]);
+});
+
+test('a finalize that did not go through is made by the next call without sending the segments again; an upload X no longer has ends plainly', async () => {
+  const video = patterned(5 * MB);
+  let finalizes = 0;
+  const flaky = setup(x({
+    overrides: {
+      'GET https://media.example.com/clip.mp4': rangeServer(video).handler,
+      [`POST https://api.x.com/2/media/upload/${MEDIA_ID}/finalize`]: () => (finalizes++ === 0
+        ? jsonResponse(503, { title: 'Service Unavailable', detail: 'Service Unavailable', status: 503 })
+        : jsonResponse(400, { title: 'Invalid Request', detail: 'Media has already been finalized.', status: 400 })),
+    },
+  }));
+  const first = await callTool(flaky.module, 'upload_media', { url: 'https://media.example.com/clip.mp4' }, flaky.ctx);
+  assert.match(first.payload.error, /^X had a server error \(HTTP 503\): Service Unavailable\. Try again later\. Every segment is in: call upload_media again with the same url and cursor \S+ to finish it\.$/);
+  const cursor = /cursor (\S+) to finish it/.exec(first.payload.error)[1];
+  const second = await callTool(flaky.module, 'upload_media', { url: 'https://media.example.com/clip.mp4', cursor }, flaky.ctx);
+  assert.equal(second.isError, false, second.payload.error);
+  assert.equal(second.payload.done, true);
+  assert.equal(second.payload.state, 'succeeded');
+  assert.equal(flaky.fetch.calls.filter((call) => call.path.endsWith('/append')).length, 2, 'the segments went once');
+  assert.deepEqual(flaky.fetch.calls.slice(-1).map((call) => `${call.method} ${call.path}`), ['GET /2/media/upload'], 'X refused a second finalize, so it was asked for the upload');
+
+  const gone = setup(x({
+    overrides: {
+      'GET https://media.example.com/clip.mp4': rangeServer(video).handler,
+      [`POST https://api.x.com/2/media/upload/${MEDIA_ID}/append`]: (request) => (request.json.segment_index === 1
+        ? jsonResponse(400, { title: 'Invalid Request', detail: 'The media upload has expired.', status: 400 })
+        : new Response(null, { status: 204 })),
+    },
+  }));
+  const expired = await callTool(gone.module, 'upload_media', { url: 'https://media.example.com/clip.mp4' }, gone.ctx);
+  assert.match(expired.payload.error, /The media upload has expired.* Upload the file again without cursor; X drops the unfinished upload after a day\.$/);
+  assert.equal(gone.fetch.calls.some((call) => call.path.endsWith('/finalize')), false);
 });
 
 test('media X cannot process, or that is still processing, posts nothing', async () => {

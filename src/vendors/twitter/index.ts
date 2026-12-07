@@ -12,10 +12,13 @@
 //
 // Hosts end a tool call after about a minute and drop a late result, so
 // waits for X to process a GIF or video end 35 seconds into the call, and a
-// thread starts no post after 45 seconds.
+// thread starts no post after 45 seconds. upload_media reads its file by byte
+// range, one segment just before it is sent, and goes on across calls with a
+// cursor that carries the next segment (source.ts).
 
-import { apiTools, defineConnector, formatNumber, OutcomeUnknown, ToolFailure, truncate, type ToolHelpers } from '../../core/index.js';
-import { base64, sniffMedia, VIDEO_MAX_BYTES } from './media.js';
+import { apiTools, defineConnector, formatNumber, OutcomeUnknown, sha256Hex, ToolFailure, truncate, type ToolHelpers } from '../../core/index.js';
+import { base64, KINDS, sniffMedia, VIDEO_MAX_BYTES, type MediaKind } from './media.js';
+import { readPart, SourceProblem, STRONG_ETAG, type SourcePart } from './source.js';
 
 const SEGMENT_BYTES = 4 * 1024 * 1024;
 /** No wait for media processing goes on past this point of a call: hosts end a call after about a minute and drop a late result. */
@@ -144,8 +147,46 @@ async function uploadMedia(h: ToolHelpers, url: string, what: string, waitSecond
       errors: { 403: MEDIA_REFUSED },
     });
   }
-  const finalized = await h.api({ method: 'POST', path: `/2/media/upload/${mediaId}/finalize`, errors: { 403: MEDIA_REFUSED } });
-  const mediaKey = typeof finalized.data?.data?.media_key === 'string' ? finalized.data.data.media_key : init.data?.data?.media_key;
+  const finished = await finishUpload(h, mediaId, what, waitSeconds, deadline, altText);
+  return compact({
+    mediaId,
+    mediaKey: finished.mediaKey ?? init.data?.data?.media_key,
+    type: kind.type,
+    category: kind.category,
+    bytes: bytes.length,
+    state: finished.state,
+    progressPercent: finished.progressPercent,
+  }) as unknown as Uploaded;
+}
+
+interface Finished {
+  mediaKey?: string;
+  state: string;
+  progressPercent?: number;
+}
+
+/**
+ * Finalizes an upload whose segments are all in, then follows the processing
+ * of a GIF or a video for up to `waitSeconds`, never past `deadline`, and adds
+ * the alt text once the file is ready. With `again`, a finalize X refuses may
+ * be one an earlier call made already: X is then asked for the upload's state.
+ */
+async function finishUpload(h: ToolHelpers, mediaId: string, what: string, waitSeconds: number, deadline: number, altText?: string, again = false): Promise<Finished> {
+  let finalized: { data: any };
+  try {
+    finalized = await h.api({ method: 'POST', path: `/2/media/upload/${mediaId}/finalize`, errors: { 403: MEDIA_REFUSED } });
+  } catch (error) {
+    if (!again || !(error instanceof ToolFailure) || error.details.status === 403 || error.details.status === 429) throw error;
+    let status: { data: any };
+    try {
+      status = await h.api({ path: '/2/media/upload', query: { command: 'STATUS', media_id: mediaId } });
+    } catch {
+      throw error;
+    }
+    if (!status.data?.data) throw error;
+    finalized = status;
+  }
+  const mediaKey = typeof finalized.data?.data?.media_key === 'string' ? finalized.data.data.media_key : undefined;
   let processing: Processing | undefined = finalized.data?.data?.processing_info;
 
   let waited = 0;
@@ -166,15 +207,115 @@ async function uploadMedia(h: ToolHelpers, url: string, what: string, waitSecond
   if (altText && state === 'succeeded') {
     await h.api({ method: 'POST', path: '/2/media/metadata', json: { id: mediaId, metadata: { alt_text: { text: altText } } }, errors: { 403: MEDIA_REFUSED } });
   }
-  return compact({
-    mediaId,
-    mediaKey,
-    type: kind.type,
-    category: kind.category,
-    bytes: bytes.length,
-    state,
-    progressPercent: state === 'succeeded' ? undefined : processing?.progress_percent,
-  }) as unknown as Uploaded;
+  return compact({ mediaKey, state, progressPercent: state === 'succeeded' ? undefined : processing?.progress_percent }) as unknown as Finished;
+}
+
+/** An upload_media upload that goes on across calls: what its cursor carries. */
+interface MediaUpload {
+  mediaId: string;
+  total: number;
+  /** The first segment not sent yet. */
+  next: number;
+  kind: MediaKind;
+  /** A digest of the URL, so a cursor goes on only with its own file. */
+  source: string;
+  etag?: string;
+}
+
+/** How long upload_media starts segments for, leaving the rest of the host's minute for the last one and the finalize. */
+const UPLOAD_BUDGET_MS = 35_000;
+const START_AGAIN = 'Upload the file again without cursor; X drops the unfinished upload after a day.';
+
+async function sourceKey(url: string): Promise<string> {
+  let normal = url;
+  try {
+    normal = new URL(url).toString();
+  } catch {
+    // compared as given
+  }
+  return (await sha256Hex(normal)).slice(0, 16);
+}
+
+function mediaCursor(upload: MediaUpload): Record<string, string | number> {
+  return { m: upload.mediaId, n: upload.total, s: upload.next, y: upload.kind.type, u: upload.source, ...(upload.etag ? { e: upload.etag } : {}) };
+}
+
+/** The upload a cursor carries, or undefined for one that carries none (a cursor is plain base64 JSON anyone can write). */
+function uploadFromCursor(state: Record<string, unknown>): MediaUpload | undefined {
+  const { m, n, s, y, u, e } = state;
+  if (typeof m !== 'string' || !new RegExp(ID).test(m) || typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0) return undefined;
+  if (typeof s !== 'number' || !Number.isSafeInteger(s) || s < 0 || s > Math.ceil(n / SEGMENT_BYTES) || typeof u !== 'string' || typeof y !== 'string') return undefined;
+  const kind = Object.hasOwn(KINDS, y) ? KINDS[y as MediaKind['type']] : undefined;
+  if (!kind || n > kind.maxBytes) return undefined;
+  return { mediaId: m, total: n, next: s, kind, source: u, ...(typeof e === 'string' && STRONG_ETAG.test(e) ? { etag: e } : {}) };
+}
+
+function changedSince(upload: MediaUpload, part: SourcePart): string | undefined {
+  if (part.total !== upload.total) {
+    return `The file at url is ${formatNumber(part.total)} bytes now, not the ${formatNumber(upload.total)} it had when the upload started.`;
+  }
+  if (upload.etag && part.etag && upload.etag !== part.etag) return 'The file at url changed since the upload started (its ETag is different).';
+  return undefined;
+}
+
+/** A refusal's words without the core's "Nothing was changed.", which a call in the middle of an upload cannot say. */
+function said(error: ToolFailure): string {
+  return error.message.replace(/ ?Nothing was changed\./, '').trim();
+}
+
+type AppendOutcome = { kind: 'sent' } | { kind: 'more'; stopped?: string; retryAfter?: number };
+
+/**
+ * Appends the segments not sent yet, in order, each read by byte range just
+ * before it goes. A segment starts only while the time spent plus 1.5 times
+ * the last one's stays within UPLOAD_BUDGET_MS. upload.next moves past each
+ * segment X took; one it did not take goes again with the next call.
+ */
+async function appendSegments(h: ToolHelpers, upload: MediaUpload, url: string, started: number, held?: SourcePart, heldSince?: number): Promise<AppendOutcome> {
+  const segments = Math.ceil(upload.total / SEGMENT_BYTES);
+  let partStarted = heldSince ?? Date.now();
+  let lastMs = 0;
+  let sent = 0;
+  while (upload.next < segments) {
+    if (sent > 0) {
+      if (h.ctx.signal?.aborted) return { kind: 'more', stopped: 'The call was cancelled.' };
+      if (Date.now() - started + lastMs * 1.5 > UPLOAD_BUDGET_MS) return { kind: 'more' };
+      partStarted = Date.now();
+    }
+    const name = `segment ${upload.next + 1} of ${segments}`;
+    const offset = upload.next * SEGMENT_BYTES;
+    const end = Math.min(offset + SEGMENT_BYTES, upload.total);
+    if (!held || held.start > offset || held.start + held.bytes.length < end) {
+      try {
+        held = await readPart(h, url, offset, end - 1);
+      } catch (error) {
+        if (error instanceof SourceProblem) return { kind: 'more', stopped: `Reading ${name} of the file failed. ${error.message}` };
+        throw error;
+      }
+      const changed = changedSince(upload, held);
+      if (changed) throw new ToolFailure(`${changed} ${START_AGAIN}`);
+    }
+    try {
+      await h.api({
+        method: 'POST',
+        path: `/2/media/upload/${upload.mediaId}/append`,
+        json: { media: base64(held.bytes.subarray(offset - held.start, end - held.start)), segment_index: upload.next },
+        errors: { 403: MEDIA_REFUSED, 404: 'X found no such upload (it expires a day after it starts)' },
+      });
+    } catch (error) {
+      if (!(error instanceof ToolFailure)) throw error;
+      const status = error.details.status;
+      // A refusal of the upload itself ends it; a rate limit or an error on X's side leaves the segment to the next call.
+      if (status !== undefined && status >= 400 && status < 500 && status !== 429 && status !== 408) {
+        throw new ToolFailure(`${said(error)} ${START_AGAIN}`, error.details);
+      }
+      return { kind: 'more', stopped: `X did not take ${name} of the file: ${said(error)}`, ...(error.details.retryAfter !== undefined ? { retryAfter: error.details.retryAfter } : {}) };
+    }
+    upload.next += 1;
+    sent += 1;
+    lastMs = Date.now() - partStarted;
+  }
+  return { kind: 'sent' };
 }
 
 interface MediaArgs {
@@ -401,27 +542,106 @@ const connector = defineConnector({
       title: 'Upload media to X',
       description:
         'Uploads one image, GIF or video from a public https URL to X with the chunked upload and returns its media_id for create_post '
-        + 'or create_thread (media_ids). JPEG, PNG or WebP up to 5 MB, GIF up to 15 MB, MP4 or MOV video up to 512 MB. Waits a little for X '
-        + 'to process a GIF or video; one still processing comes back with ready: false, to follow with get_media_status. The way to post '
-        + 'a video. Nothing is posted; an unused upload expires after a day.',
+        + 'or create_thread (media_ids). JPEG, PNG or WebP up to 5 MB, GIF up to 15 MB, MP4 or MOV video up to 512 MB. The file goes in '
+        + 'segments of 4 MB, each read from the URL by byte range just before it is sent, for about 35 seconds a call: while done is '
+        + 'false, call again with the same url and cursor set to the latest nextCursor. Then it waits a little for X to process a GIF or '
+        + 'video; one still processing comes back with ready: false, to follow with get_media_status. The way to post a video. Nothing '
+        + 'is posted; an unused upload expires after a day.',
       inputSchema: {
         type: 'object',
         properties: {
           url: { ...HTTPS_URL, description: 'A public https URL of the image, GIF or video.' },
-          alt_text: { type: 'string', maxLength: 1000, description: 'Alt text describing it, up to 1,000 characters.' },
+          alt_text: { type: 'string', maxLength: 1000, description: 'Alt text describing it, up to 1,000 characters (give it again with the last call of an upload).' },
           wait_seconds: WAIT_SCHEMA,
+          cursor: {
+            type: 'string',
+            maxLength: 1000,
+            description: 'nextCursor from the previous result, while done is false: goes on with that upload from the next segment. Give the same url with it. Leave out to start an upload.',
+          },
         },
         required: ['url'],
         additionalProperties: false,
       },
-      async run(args: { url: string; alt_text?: string; wait_seconds: number }, h) {
-        const file = await uploadMedia(h, args.url, 'media', args.wait_seconds, Date.now() + PROCESSING_BUDGET_MS, args.alt_text);
+      async run(args: { url: string; alt_text?: string; wait_seconds: number; cursor?: string }, h) {
+        const started = Date.now();
+        const carried = h.cursor(args.cursor);
+        let upload: MediaUpload;
+        let held: SourcePart | undefined;
+        let heldSince: number | undefined;
+        if (carried) {
+          const state = uploadFromCursor(carried);
+          if (!state) throw new ToolFailure('The cursor holds no upload: pass nextCursor unchanged, or leave cursor out to start a new upload. Nothing was changed.');
+          if (state.source !== (await sourceKey(args.url))) {
+            throw new ToolFailure('The cursor belongs to an upload of another url: give the url it started with, or leave cursor out to start a new upload. Nothing was changed.');
+          }
+          upload = state;
+        } else {
+          heldSince = Date.now();
+          try {
+            held = await readPart(h, args.url, 0, SEGMENT_BYTES - 1);
+          } catch (error) {
+            if (error instanceof SourceProblem) throw new ToolFailure(`${error.message} Nothing was changed.`);
+            throw error;
+          }
+          const kind = sniffMedia(held.bytes);
+          if (!kind) throw new ToolFailure('The media URL did not return a JPEG, PNG, WebP or GIF image, or an MP4 or MOV video. Nothing was changed.');
+          if (held.total > kind.maxBytes) {
+            throw new ToolFailure(`The media has ${formatNumber(held.total)} bytes; X takes up to ${formatNumber(kind.maxBytes)} for a ${kind.type} file. Nothing was changed.`);
+          }
+          const init = await h.api({
+            method: 'POST',
+            path: '/2/media/upload/initialize',
+            json: { media_type: kind.type, total_bytes: held.total, media_category: kind.category },
+            errors: { 403: MEDIA_REFUSED },
+          });
+          const mediaId = init.data?.data?.id;
+          if (typeof mediaId !== 'string' || !new RegExp(ID).test(mediaId)) throw new ToolFailure('X did not start the upload. Nothing was changed.');
+          upload = { mediaId, total: held.total, next: 0, kind, source: await sourceKey(args.url), ...(held.etag ? { etag: held.etag } : {}) };
+        }
+
+        const segments = Math.ceil(upload.total / SEGMENT_BYTES);
+        const again = carried !== null && upload.next >= segments;
+        const outcome = await appendSegments(h, upload, args.url, started, held, heldSince);
+        if (outcome.kind === 'more') {
+          const first = outcome.stopped
+            ? `Deal with what stopped says first${outcome.retryAfter !== undefined ? ` (wait ${outcome.retryAfter} seconds)` : ''}, then `
+            : 'To go on, ';
+          return compact({
+            done: false,
+            mediaId: upload.mediaId,
+            segmentsSent: upload.next,
+            segmentsTotal: segments,
+            bytesSent: Math.min(upload.next * SEGMENT_BYTES, upload.total),
+            bytesTotal: upload.total,
+            stopped: outcome.stopped,
+            retryAfter: outcome.retryAfter,
+            nextCursor: h.makeCursor(mediaCursor(upload)),
+            next: `${first}call upload_media again with the same url and cursor set to this nextCursor, until done is true. Go on soon: X drops an unfinished upload after a day.`,
+          });
+        }
+        let finished: Finished;
+        try {
+          finished = await finishUpload(h, upload.mediaId, 'media', args.wait_seconds, started + PROCESSING_BUDGET_MS, args.alt_text, again);
+        } catch (error) {
+          // Every segment is in: a finalize that did not go through can be made by the next call, without sending them again.
+          if (error instanceof ToolFailure && error.details.status !== 403 && !/could not process/.test(error.message)) {
+            throw new ToolFailure(`${said(error)} Every segment is in: call upload_media again with the same url and cursor ${h.makeCursor(mediaCursor(upload))} to finish it.`, error.details);
+          }
+          throw error;
+        }
         return compact({
-          ...file,
-          ready: file.state === 'succeeded',
-          note: file.state === 'succeeded'
+          done: true,
+          mediaId: upload.mediaId,
+          mediaKey: finished.mediaKey,
+          type: upload.kind.type,
+          category: upload.kind.category,
+          bytes: upload.total,
+          state: finished.state,
+          progressPercent: finished.progressPercent,
+          ready: finished.state === 'succeeded',
+          note: finished.state === 'succeeded'
             ? undefined
-            : `X is still processing it: check get_media_status with media_id ${file.mediaId} until it is ready, then post it with media_ids.${args.alt_text ? ' Its alt text was not added yet: add it with api_request (POST /2/media/metadata) once it is ready.' : ''}`,
+            : `X is still processing it: check get_media_status with media_id ${upload.mediaId} until it is ready, then post it with media_ids.${args.alt_text ? ' Its alt text was not added yet: add it with api_request (POST /2/media/metadata) once it is ready.' : ''}`,
         });
       },
     },
