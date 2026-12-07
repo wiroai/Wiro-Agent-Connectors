@@ -1,0 +1,24 @@
+{
+  "value": {
+    "uploadUrlsExpireAt": 1799200000000,
+    "video": "urn:li:video:C5F10AQexampleVideo",
+    "uploadInstructions": [
+      {
+        "uploadUrl": "https://www.linkedin.com/dms-uploads/sp/v2/C5F10AQexampleVideo/uploadedVideo/0?ca=vector_feedshare&cn=uploads&sau=aHR0cHM6Ly9leGFtcGxlLmNvbQ&v=beta&ut=1Kr3example",
+        "firstByte": 0,
+        "lastByte": 4194303
+      },
+      {
+        "uploadUrl": "https://www.linkedin.com/dms-uploads/sp/v2/C5F10AQexampleVideo/uploadedVideo/1?ca=vector_feedshare&cn=uploads&sau=aHR0cHM6Ly9leGFtcGxlLmNvbQ&v=beta&ut=1Kr3example",
+        "firstByte": 4194304,
+        "lastByte": 8388607
+      },
+      {
+        "uploadUrl": "https://www.linkedin.com/dms-uploads/sp/v2/C5F10AQexampleVideo/uploadedVideo/2?ca=vector_feedshare&cn=uploads&sau=aHR0cHM6Ly9leGFtcGxlLmNvbQ&v=beta&ut=1Kr3example",
+        "firstByte": 8388608,
+        "lastByte": 9437183
+      }
+    ],
+    "uploadToken": ""
+  }
+}

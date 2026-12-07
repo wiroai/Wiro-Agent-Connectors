@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bytesResponse, callTool, fakeFetch, fixture, jsonResponse, loadModuleFor, makeContext, textResponse } from '../../../tests/helpers.mjs';
+import { bytesResponse, callTool, controlClock, fakeFetch, fixture, jsonResponse, loadModuleFor, makeContext, textResponse } from '../../../tests/helpers.mjs';
 
 const TOKEN = 'AQXexampleLinkedInToken123';
 const ORG = '12345678';
@@ -229,7 +229,9 @@ test('the organization ID may be pasted as a URN or an admin URL; a missing or o
 test('bad combinations, a WebP image and an unknown upload host are refused before the post', async () => {
   const both = setup(linkedin());
   const mixed = await callTool(both.module, 'create_post', { text: 'x', images: [{ url: 'https://images.example.com/a.png' }], article: { url: 'https://blog.example.com/a', title: 'A' } }, both.ctx);
-  assert.match(mixed.payload.error, /Give images or article, not both/);
+  assert.match(mixed.payload.error, /Give one of images, article or video, not more/);
+  const withVideo = await callTool(both.module, 'create_post', { text: 'x', article: { url: 'https://blog.example.com/a', title: 'A' }, video: { id: 'urn:li:video:C5F10AQexampleVideo' } }, both.ctx);
+  assert.match(withVideo.payload.error, /Give one of images, article or video, not more/);
   const connections = await callTool(both.module, 'create_post', { text: 'x', visibility: 'CONNECTIONS' }, both.ctx);
   assert.match(connections.payload.error, /cannot be limited to connections/);
   const title = await callTool(both.module, 'create_post', { text: 'x', image_title: 'T' }, both.ctx);
@@ -430,5 +432,403 @@ test('log lines carry no token, text or URL', async () => {
     assert.doesNotMatch(line, new RegExp(TOKEN));
     assert.doesNotMatch(line, /Secret|images\.example|dms-uploads/);
     assert.match(line, /^linkedin create_post (media )?(GET|POST|PUT) \d+ \d+ms$/);
+  }
+});
+
+// ─── Videos ─────────────────────────────────────────────────────
+
+const MIB = 1024 * 1024;
+const PART = 4 * MIB;
+const VIDEO = 'urn:li:video:C5F10AQexampleVideo';
+const VIDEO_PATH = `/rest/videos/${encodeURIComponent(VIDEO)}`;
+const VIDEO_URL = 'https://media.example.com/launch.mp4';
+const videoInitialize = fixture(import.meta.url, 'video-initialize.json');
+const videoResource = fixture(import.meta.url, 'video.json');
+const PART_IDS = [0, 1, 2].map((index) => `/ambry-video/signedId/part-${index}.bin`);
+
+/** An MP4 file of `size` bytes: an ftyp box, then a pattern each part can be checked by. */
+function videoFile(size, brand = 'isom') {
+  const bytes = new Uint8Array(size);
+  for (let index = 0; index < size; index++) bytes[index] = index % 251;
+  bytes.set([0, 0, 0, 0x18, ...new TextEncoder().encode(`ftyp${brand}`)], 0);
+  return bytes;
+}
+
+/** A file server that honours byte ranges and records them. */
+function mediaServer(file) {
+  const reads = [];
+  const handler = (request) => {
+    reads.push(request.headers.range);
+    const match = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range ?? '');
+    if (!match) return bytesResponse(200, file, { 'content-type': 'video/mp4', etag: '"v1"' });
+    const start = Number(match[1]);
+    const end = Math.min(Number(match[2]), file.length - 1);
+    return bytesResponse(206, file.slice(start, end + 1), { 'content-type': 'video/mp4', 'content-range': `bytes ${start}-${end}/${file.length}`, etag: '"v1"' });
+  };
+  return { reads, handler };
+}
+
+/**
+ * LinkedIn's Videos API for the 9 MiB upload of the fixture: initializeUpload,
+ * the three signed part addresses (each answering with an ETag), finalizeUpload
+ * and the video's status, which `status(n)` gives for the nth question.
+ */
+function videoLinkedIn(file, { status = () => 'AVAILABLE', part, finalize, onPart, extra = {} } = {}) {
+  const server = mediaServer(file);
+  const parts = [];
+  const asked = [];
+  const routes = {
+    'POST https://api.linkedin.com/rest/videos': (request) => {
+      if (request.query.action === 'initializeUpload') return jsonResponse(200, videoInitialize);
+      if (request.query.action === 'finalizeUpload') return finalize ? finalize(request) : new Response(null, { status: 200 });
+      throw new Error(`unexpected action ${request.query.action}`);
+    },
+    [`GET https://api.linkedin.com${VIDEO_PATH}`]: () => {
+      const answer = status(asked.length);
+      asked.push(answer);
+      return typeof answer === 'string' ? jsonResponse(200, { ...videoResource, status: answer }) : answer;
+    },
+    [`GET ${VIDEO_URL}`]: server.handler,
+    ...extra,
+  };
+  for (const index of [0, 1, 2]) {
+    routes[`PUT https://www.linkedin.com/dms-uploads/sp/v2/C5F10AQexampleVideo/uploadedVideo/${index}`] = (request) => {
+      onPart?.(index);
+      const answer = part?.(index, request);
+      if (answer) return answer;
+      parts.push(index);
+      return new Response(null, { status: 200, headers: { etag: PART_IDS[index] } });
+    };
+  }
+  return { handler: linkedin(routes), server, parts, asked };
+}
+
+const steps = (fetch) => fetch.calls.map((call) => `${call.method} ${call.path}${call.query.action ? `?${call.query.action}` : ''}`);
+const sameBytes = (body, expected) => Buffer.compare(Buffer.from(body), Buffer.from(expected)) === 0;
+
+test('upload_video reads the video by byte range, sends each part to its signed address without the token, then finishes the upload', async () => {
+  const file = videoFile(9 * MIB);
+  const li = videoLinkedIn(file);
+  const { module, fetch, ctx } = setup(li.handler);
+  const { payload, isError } = await callTool(module, 'upload_video', { video_url: VIDEO_URL }, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.deepEqual(steps(fetch), [
+    'GET /launch.mp4',
+    'POST /rest/videos?initializeUpload',
+    'PUT /dms-uploads/sp/v2/C5F10AQexampleVideo/uploadedVideo/0',
+    'GET /launch.mp4',
+    'PUT /dms-uploads/sp/v2/C5F10AQexampleVideo/uploadedVideo/1',
+    'GET /launch.mp4',
+    'PUT /dms-uploads/sp/v2/C5F10AQexampleVideo/uploadedVideo/2',
+    'POST /rest/videos?finalizeUpload',
+    `GET ${VIDEO_PATH}`,
+  ]);
+  assert.deepEqual(li.server.reads, ['bytes=0-4194303', 'bytes=4194304-8388607', 'bytes=8388608-9437183'], 'one read a part, each just before it is sent');
+  for (const call of fetch.calls.filter((item) => item.origin === 'https://media.example.com')) assert.equal(call.headers.authorization, undefined, 'no token goes with a download');
+
+  const init = fetch.calls[1];
+  assert.equal(init.headers.authorization, `Bearer ${TOKEN}`);
+  assert.deepEqual(init.json, { initializeUploadRequest: { owner: `urn:li:organization:${ORG}`, fileSizeBytes: file.length, uploadCaptions: false, uploadThumbnail: false } });
+
+  const puts = fetch.calls.filter((call) => call.method === 'PUT');
+  for (const [index, put] of puts.entries()) {
+    assert.equal(put.headers.authorization, undefined, 'the signed address takes no token');
+    assert.equal(put.headers['linkedin-version'], undefined);
+    assert.equal(put.headers['content-type'], 'application/octet-stream');
+    assert.equal(put.query.sau, 'aHR0cHM6Ly9leGFtcGxlLmNvbQ');
+    assert.ok(sameBytes(put.body, file.subarray(index * PART, Math.min((index + 1) * PART, file.length))), `part ${index} carries its own bytes`);
+  }
+
+  const finish = fetch.calls.find((call) => call.query.action === 'finalizeUpload');
+  assert.equal(finish.headers.authorization, `Bearer ${TOKEN}`);
+  assert.deepEqual(finish.json, { finalizeUploadRequest: { video: VIDEO, uploadToken: '', uploadedPartIds: PART_IDS } });
+  assert.deepEqual(payload, {
+    done: true,
+    video_id: VIDEO,
+    status: 'AVAILABLE',
+    bytes: file.length,
+    next: 'The video is ready: publish it with create_post, video.id set to video_id.',
+  });
+});
+
+test('a call stops starting parts before its time runs out; the next one goes on from the first part not sent, and a finished cursor only asks LinkedIn', async () => {
+  const file = videoFile(9 * MIB);
+  let advance;
+  const li = videoLinkedIn(file, { onPart: () => advance(12_000) });
+  const { module, context } = loadModuleFor(import.meta.url);
+  advance = controlClock(context);
+  const fetch = fakeFetch(li.handler);
+  const { ctx } = makeContext({ credentials, fetch });
+
+  // Each part takes 12 s: a second still fits 35 s (12 s + 1.5 x 12 s), a third would not (24 s + 18 s).
+  const first = await callTool(module, 'upload_video', { video_url: VIDEO_URL }, ctx);
+  assert.equal(first.isError, false, first.payload.error);
+  assert.deepEqual({ ...first.payload, nextCursor: undefined, next: undefined }, {
+    done: false,
+    video_id: VIDEO,
+    parts_sent: 2,
+    parts_total: 3,
+    bytes_sent: 2 * PART,
+    bytes_total: file.length,
+    nextCursor: undefined,
+    next: undefined,
+  });
+  assert.match(first.payload.next, /^To go on, call upload_video again with the same video_url and author and cursor set to nextCursor, until done is true\. Each call sends the parts not sent yet, none twice/);
+  assert.match(first.payload.nextCursor, /^[A-Za-z0-9_-]+$/);
+  assert.deepEqual(li.parts, [0, 1]);
+
+  const sent = fetch.calls.length;
+  const second = await callTool(module, 'upload_video', { video_url: VIDEO_URL, cursor: first.payload.nextCursor }, ctx);
+  assert.equal(second.isError, false, second.payload.error);
+  assert.deepEqual(steps(fetch).slice(sent), ['GET /launch.mp4', 'PUT /dms-uploads/sp/v2/C5F10AQexampleVideo/uploadedVideo/2', 'POST /rest/videos?finalizeUpload', `GET ${VIDEO_PATH}`]);
+  assert.equal(li.server.reads.at(-1), 'bytes=8388608-9437183');
+  assert.deepEqual(li.parts, [0, 1, 2], 'no part went twice');
+  assert.deepEqual(fetch.calls.at(-2).json.finalizeUploadRequest.uploadedPartIds, PART_IDS);
+  assert.equal(second.payload.done, true);
+  assert.equal(second.payload.video_id, VIDEO);
+
+  const again = await callTool(module, 'upload_video', { video_url: VIDEO_URL, cursor: first.payload.nextCursor }, ctx);
+  assert.equal(again.payload.done, true);
+  assert.deepEqual(steps(fetch).slice(-1), [`GET ${VIDEO_PATH}`], 'a finished upload is only asked about');
+  assert.equal(fetch.calls.filter((call) => call.query.action === 'initializeUpload').length, 1, 'one upload, opened once');
+});
+
+test('a part refused for a rate limit stops the call with the cursor, and the next call sends that part again', async () => {
+  const file = videoFile(9 * MIB);
+  let refused = 0;
+  const li = videoLinkedIn(file, {
+    part: (index) => (index === 1 && refused++ === 0 ? jsonResponse(429, { message: 'Resource level throttle limit reached', status: 429 }, { 'retry-after': '30' }) : undefined),
+  });
+  const { module, fetch, ctx } = setup(li.handler);
+  const first = await callTool(module, 'upload_video', { video_url: VIDEO_URL }, ctx);
+  assert.equal(first.isError, false, first.payload.error);
+  assert.equal(first.payload.done, false);
+  assert.equal(first.payload.parts_sent, 1);
+  assert.equal(first.payload.stopped, 'LinkedIn did not take part 2 of 3 of the video: LinkedIn rate limit reached (HTTP 429). Retry after 30 seconds.');
+  assert.equal(first.payload.retryAfter, 30);
+  assert.match(first.payload.next, /^Deal with what stopped says first \(wait 30 seconds\), then call upload_video again/);
+
+  const second = await callTool(module, 'upload_video', { video_url: VIDEO_URL, cursor: first.payload.nextCursor }, ctx);
+  assert.equal(second.payload.done, true, second.payload.error);
+  assert.deepEqual(li.parts, [0, 1, 2]);
+  assert.deepEqual(fetch.calls.find((call) => call.query.action === 'finalizeUpload').json.finalizeUploadRequest.uploadedPartIds, PART_IDS);
+});
+
+test('a cursor goes on only with its own video_url and author; without the part addresses LinkedIn is asked, and an unfinished upload starts again', async () => {
+  const file = videoFile(9 * MIB);
+  let advance;
+  const li = videoLinkedIn(file, { onPart: () => advance(30_000) });
+  const { module, context } = loadModuleFor(import.meta.url);
+  advance = controlClock(context);
+  const fetch = fakeFetch(li.handler);
+  const { ctx } = makeContext({ credentials, fetch });
+  const first = await callTool(module, 'upload_video', { video_url: VIDEO_URL }, ctx);
+  assert.equal(first.payload.parts_sent, 1, first.payload.error);
+  const cursor = first.payload.nextCursor;
+
+  const sent = fetch.calls.length;
+  const elsewhere = await callTool(module, 'upload_video', { video_url: 'https://media.example.com/other.mp4', cursor }, ctx);
+  assert.match(elsewhere.payload.error, /The cursor belongs to an upload of another video_url/);
+  const member = await callTool(module, 'upload_video', { video_url: VIDEO_URL, author: 'member', cursor }, ctx);
+  assert.match(member.payload.error, new RegExp(`The cursor belongs to an upload for urn:li:organization:${ORG}: give the author it started with`));
+  assert.deepEqual(steps(fetch).slice(sent), ['GET /v2/me'], 'only the member was read');
+
+  // Another host process: no part addresses in its memory.
+  const waiting = setup(videoLinkedIn(file, { status: () => 'WAITING_UPLOAD' }).handler);
+  const lost = await callTool(waiting.module, 'upload_video', { video_url: VIDEO_URL, cursor }, waiting.ctx);
+  assert.match(lost.payload.error, /This host no longer holds the upload's part addresses .*LinkedIn cannot say which parts it has\. Upload the video again without cursor/);
+  assert.deepEqual(steps(waiting.fetch), [`GET ${VIDEO_PATH}`]);
+
+  const processing = setup(videoLinkedIn(file, { status: () => 'PROCESSING' }).handler);
+  const known = await callTool(processing.module, 'upload_video', { video_url: VIDEO_URL, cursor }, processing.ctx);
+  assert.deepEqual(known.payload, {
+    done: true,
+    video_id: VIDEO,
+    status: 'PROCESSING',
+    bytes: file.length,
+    next: 'LinkedIn is processing the video, usually for a minute or two: call get_video until status is AVAILABLE, then publish it with create_post, video.id set to video_id.',
+  });
+});
+
+test('upload_video refuses a MOV file, a file that is not a video and a size LinkedIn does not take, before anything reaches LinkedIn', async () => {
+  const big = (request) => bytesResponse(206, videoFile(PART), { 'content-range': `bytes 0-${PART - 1}/${600 * MIB}` });
+  const { module, fetch, ctx } = setup(linkedin({
+    'GET https://media.example.com/clip.mov': () => bytesResponse(200, videoFile(200_000, 'qt  ')),
+    'GET https://media.example.com/page.html': () => bytesResponse(200, new TextEncoder().encode('<html>not a video</html>'.repeat(10_000))),
+    'GET https://media.example.com/short.mp4': () => bytesResponse(200, videoFile(50_000)),
+    'GET https://media.example.com/huge.mp4': big,
+  }));
+  for (const [name, error] of [
+    ['clip.mov', /The video is a MOV file, and LinkedIn takes MP4 videos/],
+    ['page.html', /did not return an MP4 video, the format LinkedIn takes/],
+    ['short.mp4', /The video is 50,000 bytes; LinkedIn takes videos of 75 KB to 500 MB\. Nothing was changed\./],
+    ['huge.mp4', /The video is 629,145,600 bytes; LinkedIn takes videos of 75 KB to 500 MB/],
+  ]) {
+    const { payload } = await callTool(module, 'upload_video', { video_url: `https://media.example.com/${name}` }, ctx);
+    assert.match(payload.error, error, name);
+  }
+  assert.equal(fetch.calls.some((call) => call.origin !== 'https://media.example.com'), false, 'nothing reached LinkedIn');
+});
+
+test('an expired part address stops the upload for good, and an address on another host is never used', async () => {
+  const file = videoFile(9 * MIB);
+  const expired = setup(videoLinkedIn(file, { part: (index) => (index === 1 ? jsonResponse(401, { message: 'Upload URL expired', status: 401 }) : undefined) }).handler);
+  const stopped = await callTool(expired.module, 'upload_video', { video_url: VIDEO_URL }, expired.ctx);
+  assert.match(stopped.payload.error, /^LinkedIn refused part 2 of 3 of the video: its upload addresses have expired \(HTTP 401\)\..* Upload the video again without cursor/);
+  assert.equal(expired.fetch.calls.some((call) => call.query.action === 'finalizeUpload'), false);
+
+  const moved = { value: { ...videoInitialize.value, uploadInstructions: videoInitialize.value.uploadInstructions.map((item, index) => (index === 2 ? { ...item, uploadUrl: 'https://uploads.example.net/put/2' } : item)) } };
+  const elsewhere = setup(videoLinkedIn(file, { extra: { 'POST https://api.linkedin.com/rest/videos': () => jsonResponse(200, moved) } }).handler);
+  const refused = await callTool(elsewhere.module, 'upload_video', { video_url: VIDEO_URL }, elsewhere.ctx);
+  assert.match(refused.payload.error, /uploaded to uploads\.example\.net, an address this connector does not send files to\. Nothing was changed\./);
+  assert.equal(elsewhere.fetch.calls.some((call) => call.method === 'PUT'), false, 'no part went anywhere');
+
+  const gap = { value: { ...videoInitialize.value, uploadInstructions: videoInitialize.value.uploadInstructions.slice(0, 2) } };
+  const short = setup(videoLinkedIn(file, { extra: { 'POST https://api.linkedin.com/rest/videos': () => jsonResponse(200, gap) } }).handler);
+  const partial = await callTool(short.module, 'upload_video', { video_url: VIDEO_URL }, short.ctx);
+  assert.match(partial.payload.error, /byte ranges do not cover the whole file/);
+});
+
+test('a finish without a clear answer: LinkedIn is asked, the video comes back when it was finished, and a finish it still waits for is left to the next call', async () => {
+  const file = videoFile(9 * MIB);
+  const busy = () => jsonResponse(503, { message: 'Service unavailable', status: 503 });
+
+  const landed = setup(videoLinkedIn(file, { finalize: busy, status: (n) => (n === 0 ? 'PROCESSING' : 'AVAILABLE') }).handler);
+  const done = await callTool(landed.module, 'upload_video', { video_url: VIDEO_URL }, landed.ctx);
+  assert.equal(done.isError, false, done.payload.error);
+  assert.equal(done.payload.done, true);
+  assert.equal(done.payload.status, 'AVAILABLE');
+  assert.equal(landed.fetch.calls.filter((call) => call.query.action === 'finalizeUpload').length, 1, 'the finish went once');
+
+  let finishes = 0;
+  const waits = videoLinkedIn(file, { finalize: () => (finishes++ === 0 ? busy() : new Response(null, { status: 200 })), status: (n) => (n < 2 ? 'WAITING_UPLOAD' : 'AVAILABLE') });
+  const waiting = setup(waits.handler);
+  const first = await callTool(waiting.module, 'upload_video', { video_url: VIDEO_URL }, waiting.ctx);
+  assert.match(first.payload.error, /LinkedIn did not answer clearly when the upload was finished, and still waits for it\. Call upload_video again with the same video_url and cursor \S+ to finish it/);
+  const cursor = /cursor (\S+) to finish it/.exec(first.payload.error)[1];
+  const second = await callTool(waiting.module, 'upload_video', { video_url: VIDEO_URL, cursor }, waiting.ctx);
+  assert.equal(second.payload.done, true, second.payload.error);
+  assert.deepEqual(waits.parts, [0, 1, 2], 'the parts were not sent again');
+  assert.equal(finishes, 2);
+
+  const unclear = setup(videoLinkedIn(file, { finalize: busy, status: () => jsonResponse(500, { message: 'Internal error', status: 500 }) }).handler);
+  const unknown = await callTool(unclear.module, 'upload_video', { video_url: VIDEO_URL }, unclear.ctx);
+  assert.equal(unknown.payload.outcome, 'unknown');
+  assert.equal(unknown.payload.check, 'get_video');
+  assert.match(unknown.payload.error, /it is not known whether the change was made\. Call upload_video again with cursor \S+: it asks LinkedIn first/);
+});
+
+test('a video LinkedIn is still processing comes back as done, with get_video to wait on', async () => {
+  const file = videoFile(9 * MIB);
+  let advance;
+  const li = videoLinkedIn(file, { status: () => { advance(41_000); return 'PROCESSING'; } });
+  const { module, context } = loadModuleFor(import.meta.url);
+  advance = controlClock(context);
+  const fetch = fakeFetch(li.handler);
+  const { ctx } = makeContext({ credentials, fetch });
+  const { payload } = await callTool(module, 'upload_video', { video_url: VIDEO_URL }, ctx);
+  assert.equal(payload.done, true, payload.error);
+  assert.equal(payload.status, 'PROCESSING');
+  assert.match(payload.next, /call get_video until status is AVAILABLE/);
+  assert.equal(li.asked.length, 1, 'no more questions once the call\'s time is up');
+});
+
+test('get_video gives the status, owner, length and shape, and a failed video\'s reason', async () => {
+  const { module, fetch, ctx } = setup(videoLinkedIn(videoFile(100_000)).handler);
+  const { payload, isError } = await callTool(module, 'get_video', { video_id: VIDEO }, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.equal(fetch.calls[0].url, `https://api.linkedin.com${VIDEO_PATH}`);
+  assert.deepEqual(payload, {
+    id: VIDEO,
+    status: 'AVAILABLE',
+    owner: `urn:li:organization:${ORG}`,
+    duration_seconds: 42.5,
+    aspect_ratio: '9:16',
+    next: 'Ready: publish it with create_post, video.id set to this id.',
+  });
+
+  const failed = setup(linkedin({ [`GET https://api.linkedin.com${VIDEO_PATH}`]: () => jsonResponse(200, { ...videoResource, status: 'PROCESSING_FAILED', processingFailureReason: 'Video is too short' }) }));
+  const broken = await callTool(failed.module, 'get_video', { video_id: VIDEO }, failed.ctx);
+  assert.equal(broken.payload.failure_reason, 'Video is too short');
+  assert.match(broken.payload.next, /could not process the video/);
+});
+
+test('create_post posts a processed video of its own author, and refuses one still processing or uploaded for another author', async () => {
+  const { module, fetch, ctx } = setup(videoLinkedIn(videoFile(100_000)).handler);
+  const { payload, isError } = await callTool(module, 'create_post', { text: 'Our new model in 60 seconds', video: { id: VIDEO, title: 'Launch film' } }, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.deepEqual(steps(fetch), [`GET ${VIDEO_PATH}`, 'POST /rest/posts']);
+  assert.deepEqual(fetch.calls[1].json.content, { media: { id: VIDEO, title: 'Launch film' } });
+  assert.equal(payload.content, 'video');
+  assert.equal(payload.id, POST_URN);
+
+  const processing = setup(videoLinkedIn(videoFile(100_000), { status: () => 'PROCESSING' }).handler);
+  const early = await callTool(processing.module, 'create_post', { text: 'x', video: { id: VIDEO } }, processing.ctx);
+  assert.match(early.payload.error, /LinkedIn is still processing the video \(PROCESSING\): call get_video until status is AVAILABLE, usually a minute or two, then post\. Nothing was posted\./);
+
+  const waiting = setup(videoLinkedIn(videoFile(100_000), { status: () => 'WAITING_UPLOAD' }).handler);
+  const unfinished = await callTool(waiting.module, 'create_post', { text: 'x', video: { id: VIDEO } }, waiting.ctx);
+  assert.match(unfinished.payload.error, /upload is not finished: go on with upload_video and its cursor first/);
+
+  const theirs = setup(videoLinkedIn(videoFile(100_000)).handler);
+  const other = await callTool(theirs.module, 'create_post', { text: 'x', author: 'member', video: { id: VIDEO } }, theirs.ctx);
+  assert.match(other.payload.error, new RegExp(`The video was uploaded for urn:li:organization:${ORG}, and only that author can post it`));
+  for (const run of [processing, waiting, theirs]) assert.equal(run.fetch.calls.some((call) => call.path === '/rest/posts'), false, 'nothing was posted');
+});
+
+test('a member connection LinkedIn does not show its videos still uploads and posts them, and LinkedIn checks the video itself', async () => {
+  const file = videoFile(9 * MIB);
+  const hidden = () => jsonResponse(403, { message: 'Not enough permissions to access: videos.GET.20261101', status: 403 });
+  const member = { creds: { access_token: TOKEN } };
+  const PERSON = 'urn:li:person:782bbtaQ';
+
+  const li = videoLinkedIn(file, { status: hidden });
+  const uploads = setup(li.handler, member);
+  const { payload, isError } = await callTool(uploads.module, 'upload_video', { video_url: VIDEO_URL }, uploads.ctx);
+  assert.equal(isError, false, payload.error);
+  assert.equal(uploads.fetch.calls.find((call) => call.query.action === 'initializeUpload').json.initializeUploadRequest.owner, PERSON);
+  assert.deepEqual(payload, {
+    done: true,
+    video_id: VIDEO,
+    bytes: file.length,
+    next: `LinkedIn does not show this connection its videos, so the processing cannot be followed here: in a minute or two, publish it with create_post, video.id set to ${VIDEO}. If LinkedIn answers that the video is not ready, wait a little and post again.`,
+  });
+  assert.equal(li.asked.length, 1, 'asked once, not again after the refusal');
+
+  const posts = setup(videoLinkedIn(file, { status: hidden }).handler, member);
+  const posted = await callTool(posts.module, 'create_post', { text: 'Our new model', video: { id: VIDEO, title: 'Launch film' } }, posts.ctx);
+  assert.equal(posted.isError, false, posted.payload.error);
+  assert.deepEqual(steps(posts.fetch), ['GET /v2/me', `GET ${VIDEO_PATH}`, 'POST /rest/posts']);
+  assert.equal(posts.fetch.calls[2].json.author, PERSON);
+  assert.deepEqual(posts.fetch.calls[2].json.content, { media: { id: VIDEO, title: 'Launch film' } });
+  assert.equal(posted.payload.content, 'video');
+
+  const early = setup(videoLinkedIn(file, {
+    status: hidden,
+    extra: { 'POST https://api.linkedin.com/rest/posts': () => jsonResponse(400, { message: 'Media asset is processing', status: 400 }) },
+  }).handler, member);
+  const refused = await callTool(early.module, 'create_post', { text: 'x', video: { id: VIDEO } }, early.ctx);
+  assert.match(refused.payload.error, /^LinkedIn did not accept the post: its video may not be ready yet \(still processing: wait a minute and post again; or its upload not finished: finish it with upload_video\), or it was uploaded for another author \(HTTP 400\)\. LinkedIn said: "Media asset is processing"\. Nothing was changed\.$/);
+
+  const unclear = videoLinkedIn(file, { status: hidden, finalize: () => jsonResponse(503, { message: 'Service unavailable', status: 503 }) });
+  const finishing = setup(unclear.handler, member);
+  const unknown = await callTool(finishing.module, 'upload_video', { video_url: VIDEO_URL }, finishing.ctx);
+  assert.equal(unknown.payload.outcome, 'unknown');
+  assert.match(unknown.payload.error, new RegExp(`LinkedIn does not show this connection its videos, so it cannot be asked: in a minute or two, publish the video with create_post, video\\.id set to ${VIDEO}\\. If LinkedIn answers that the video's upload is not finished, upload the video again without cursor\\.`));
+  assert.equal(finishing.fetch.calls.filter((call) => call.query.action === 'finalizeUpload').length, 1, 'the finish went once');
+
+  const lookup = setup(linkedin({ [`GET https://api.linkedin.com${VIDEO_PATH}`]: hidden }), member);
+  const read = await callTool(lookup.module, 'get_video', { video_id: VIDEO }, lookup.ctx);
+  assert.match(read.payload.error, /LinkedIn refused to show the video: it shows a connection only its own member's or Page's videos, and may show a member connection none/);
+});
+
+test('upload log lines carry no token, no address and no URL', async () => {
+  const { module, ctx, logs } = setup(videoLinkedIn(videoFile(9 * MIB)).handler);
+  await callTool(module, 'upload_video', { video_url: VIDEO_URL }, ctx);
+  assert.ok(logs.length >= 9);
+  for (const line of logs) {
+    assert.doesNotMatch(line, new RegExp(TOKEN));
+    assert.doesNotMatch(line, /media\.example|dms-uploads|sau=|ambry/);
+    assert.match(line, /^linkedin upload_video (media )?(GET|POST|PUT) \d+ \d+ms$/);
   }
 });
