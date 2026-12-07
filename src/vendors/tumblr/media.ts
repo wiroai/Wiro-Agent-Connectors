@@ -1,8 +1,8 @@
 import { utf8Bytes } from '../../core/index.js';
 
-// Images told apart by their first bytes (a server's Content-Type is not
-// trusted), their pixel size for Tumblr's media objects, and the
-// multipart/form-data body that carries a post's JSON with its image files.
+// Images and videos told apart by their first bytes (a server's Content-Type
+// is not trusted), their pixel size for Tumblr's media objects, and the
+// multipart/form-data body that carries a post's JSON with its media files.
 
 export type ImageType = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
 
@@ -79,6 +79,66 @@ export function imageSize(bytes: Uint8Array, type: ImageType): Size | undefined 
   }
   if (type === 'image/jpeg') return jpegSize(bytes);
   return webpSize(bytes);
+}
+
+/** 'mp4' or 'mov' from a video file's ftyp box, else undefined. */
+export function sniffVideo(bytes: Uint8Array): 'mp4' | 'mov' | undefined {
+  if (bytes.length < 12 || ascii(bytes, 4, 4) !== 'ftyp') return undefined;
+  const brand = ascii(bytes, 8, 4);
+  if (brand === 'qt  ') return 'mov';
+  // Still images and audio share the box format.
+  if (['avif', 'avis', 'heic', 'heix', 'mif1', 'msf1', 'M4A ', 'M4B '].includes(brand)) return undefined;
+  return 'mp4';
+}
+
+interface Box {
+  type: string;
+  start: number;
+  end: number;
+}
+
+/** The boxes of an MP4 between two offsets: each box's type and where its content starts and ends. */
+function boxes(view: DataView, from: number, to: number): Box[] {
+  const found: Box[] = [];
+  let offset = from;
+  while (offset + 8 <= to) {
+    let size = view.getUint32(offset);
+    let header = 8;
+    if (size === 1) {
+      if (offset + 16 > to) break;
+      size = Number(view.getBigUint64(offset + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = to - offset;
+    }
+    if (size < header || offset + size > to) break;
+    const type = String.fromCharCode(view.getUint8(offset + 4), view.getUint8(offset + 5), view.getUint8(offset + 6), view.getUint8(offset + 7));
+    found.push({ type, start: offset + header, end: offset + size });
+    offset += size;
+  }
+  return found;
+}
+
+/** The pixel size an MP4 shows its video track at (from the track header, turned when the video is rotated), when it can be read. */
+export function videoSize(bytes: Uint8Array): Size | undefined {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const moov = boxes(view, 0, bytes.length).find((box) => box.type === 'moov');
+  if (!moov) return undefined;
+  for (const trak of boxes(view, moov.start, moov.end).filter((box) => box.type === 'trak')) {
+    const tkhd = boxes(view, trak.start, trak.end).find((box) => box.type === 'tkhd');
+    if (!tkhd) continue;
+    // After version and flags come times, ids and the duration (longer in version 1), then reserved
+    // fields, the 3x3 matrix and the width and height in 16.16 fixed point.
+    const matrix = tkhd.start + (view.getUint8(tkhd.start) === 1 ? 52 : 40);
+    if (matrix + 44 > tkhd.end) continue;
+    const width = view.getUint32(matrix + 36) >>> 16;
+    const height = view.getUint32(matrix + 40) >>> 16;
+    if (!width || !height) continue;
+    // A matrix that turns the picture a quarter (a = d = 0) swaps what is shown.
+    const turned = view.getInt32(matrix) === 0 && view.getInt32(matrix + 16) === 0;
+    return turned ? { width: height, height: width } : { width, height };
+  }
+  return undefined;
 }
 
 export type FormPart =

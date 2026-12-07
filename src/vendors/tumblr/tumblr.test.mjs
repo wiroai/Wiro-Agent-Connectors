@@ -214,7 +214,8 @@ test('Neue Post Format content goes as given, after checks for alt text and Tumb
     [{ content: [{ type: 'image', media: [{ url: 'https://cdn.example.com/a.png' }] }] }, /content\[0\] is an image without alt_text/],
     [{ content: [{ type: 'text', text: 'x'.repeat(4097) }] }, /content\[0\] has 4,097 characters; Tumblr allows 4,096 per text block/],
     [{ content: [{ text: 'no type' }] }, /content\[0\] has no type/],
-    [{ content, text: 'both' }, /Give content, or text, images and link_url, not both/],
+    [{ content, text: 'both' }, /Give content, or text, video_url, images and link_url, not both/],
+    [{ content: Array.from({ length: 11 }, () => ({ type: 'video', provider: 'youtube', url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' })) }, /The post has 11 video blocks; Tumblr allows 10/],
     [{ text: 'x'.repeat(4097) }, /Paragraph 1 has 4,097 characters/],
     [{ text: '   ' }, /The post has no content/],
     [{ tags: ['a,b'], text: 'x' }, /`tags\[0\]` does not have the expected format/],
@@ -333,7 +334,7 @@ test('writes without a clear answer are unknown and sent once, each naming the r
   assert.match(auth.payload.error, /Tumblr rejected the credentials \(HTTP 401\)(: Unable to authorize)?\. Check that the Tumblr access token is correct and still active\./);
   const forbidden = setup({ [`POST /v2/blog/${ACME}/posts`]: () => jsonResponse(403, { meta: { status: 403, msg: 'Forbidden' }, errors: [{ title: 'Forbidden', code: 8023, detail: 'Daily posting limit reached' }] }) });
   const refused = await callTool(forbidden.module, 'create_post', { text: 'x' }, forbidden.ctx);
-  assert.match(refused.payload.error, /the account may not use this blog .*, or a Tumblr limit was reached: 250 posts or 250 image uploads a day, or a full queue of 1,000 posts \(HTTP 403\)\. .*Nothing was changed\./);
+  assert.match(refused.payload.error, /the account may not use this blog .*, or a Tumblr limit was reached: 250 posts or 250 image uploads a day, 20 uploaded videos or 60 minutes of them a day, or a full queue of 1,000 posts; or the account's last uploaded video is still being processed, and the next one can go once it is done \(HTTP 403\)\. .*Nothing was changed\./);
   const limited = setup({ [`GET /v2/blog/${ACME}/posts`]: () => jsonResponse(429, { meta: { status: 429, msg: 'Limit Exceeded' } }, { 'retry-after': '120' }) });
   const rate = await callTool(limited.module, 'list_posts', {}, limited.ctx);
   assert.equal(rate.payload.retryAfter, 120);
@@ -489,4 +490,130 @@ test('upload_images stops before one post holds more than 50 MB of images', asyn
   assert.match(payload.error, /The images to upload come to more than 52,428,800 bytes, the most one post uploads here: upload the rest in another post, or leave upload_images out so Tumblr fetches the images by URL\. Nothing was sent\./);
   assert.equal(fetch.calls.filter((call) => call.origin !== 'https://api.tumblr.com').length, 3, 'it stops at the image that goes over');
   assert.equal(callsTo(fetch, 'POST', `/v2/blog/${ACME}/posts`).length, 0);
+});
+
+/** An MP4 box: its size, its type and its content. */
+function box(type, ...parts) {
+  const length = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(8 + length);
+  new DataView(out.buffer).setUint32(0, out.length);
+  out.set(new TextEncoder().encode(type), 4);
+  let offset = 8;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+/** A track header (version 0 or 1) with a size and, when turned, a quarter-turn matrix. */
+function tkhd({ version = 0, width = 0, height = 0, turned = false }) {
+  const content = new Uint8Array(version === 1 ? 96 : 84);
+  const view = new DataView(content.buffer);
+  content[0] = version;
+  const matrix = version === 1 ? 52 : 40;
+  const one = 0x00010000;
+  [turned ? 0 : one, turned ? one : 0, 0, turned ? -one : 0, turned ? 0 : one, 0, 0, 0, 0x40000000].forEach((value, index) => view.setInt32(matrix + index * 4, value));
+  view.setUint32(matrix + 36, width * 65536);
+  view.setUint32(matrix + 40, height * 65536);
+  return box('tkhd', content);
+}
+
+/** An MP4 whose movie box comes after the media data, with an audio track before the video track. */
+function mp4(video, brand = 'isom') {
+  return new Uint8Array([
+    ...box('ftyp', new TextEncoder().encode(`${brand}\0\0\x02\0isomiso2avc1mp41`)),
+    ...box('mdat', new Uint8Array(4096).fill(7)),
+    ...box('moov', box('trak', tkhd({})), box('trak', tkhd(video))),
+  ]);
+}
+
+test('video_url embeds a YouTube video by its watch link, from any of YouTube\'s link forms, and a Vimeo video by its page', async () => {
+  const id = 'aqz-KE-bpKQ';
+  for (const link of [
+    `https://www.youtube.com/watch?v=${id}&si=AbCdEf`,
+    `https://youtu.be/${id}?si=AbCdEf`,
+    `https://www.youtube.com/shorts/${id}`,
+    `https://m.youtube.com/watch?v=${id}`,
+    `https://www.youtube.com/embed/${id}`,
+  ]) {
+    const { module, fetch, ctx } = setup();
+    const { payload, isError } = await callTool(module, 'create_post', { text: 'A new model', video_url: link, link_url: 'https://wiro.ai' }, ctx);
+    assert.equal(isError, false, payload.error);
+    const [post] = callsTo(fetch, 'POST', `/v2/blog/${ACME}/posts`);
+    assert.deepEqual(post.json.content, [
+      { type: 'text', text: 'A new model' },
+      { type: 'video', provider: 'youtube', url: `https://www.youtube.com/watch?v=${id}` },
+      { type: 'link', url: 'https://wiro.ai' },
+    ], link);
+    assert.deepEqual(payload.video, { embedded_url: `https://www.youtube.com/watch?v=${id}` });
+    assert.equal(fetch.calls.length, 1, 'nothing is downloaded');
+  }
+  for (const [link, page] of [
+    ['https://vimeo.com/76979871', 'https://vimeo.com/76979871'],
+    ['https://player.vimeo.com/video/76979871?h=8272103f6e&badge=0', 'https://vimeo.com/76979871/8272103f6e'],
+  ]) {
+    const { module, fetch, ctx } = setup();
+    const { payload } = await callTool(module, 'create_post', { video_url: link }, ctx);
+    assert.deepEqual(fetch.calls[0].json.content, [{ type: 'video', provider: 'vimeo', url: page }]);
+    assert.deepEqual(payload.video, { embedded_url: page });
+  }
+  const { module, fetch, ctx } = setup();
+  for (const [link, message] of [
+    ['https://www.youtube.com/@examplechannel', /^The link names no single video on its site: give the link of the video's own page\. Nothing was sent\.$/],
+    ['https://vimeo.com/channels/staffpicks', /^The link names no single video on its site/],
+  ]) {
+    const { payload, isError } = await callTool(module, 'create_post', { video_url: link }, ctx);
+    assert.equal(isError, true);
+    assert.match(payload.error, message);
+  }
+  assert.equal(fetch.calls.length, 0);
+});
+
+test('an MP4 video_url is downloaded and uploaded with the post, its block naming the file part and the size it shows at', async () => {
+  const file = mp4({ width: 1920, height: 1080, turned: true });
+  const { module, fetch, ctx } = setup({ media: () => bytesResponse(200, file, { 'content-type': 'application/octet-stream' }) });
+  const { payload, isError } = await callTool(module, 'create_post', { text: 'A new model', video_url: 'https://cdn.example.com/clip.mp4', state: 'draft' }, ctx);
+  assert.equal(isError, false, payload.error);
+  const [download] = fetch.calls.filter((call) => call.origin !== 'https://api.tumblr.com');
+  assert.equal(download.url, 'https://cdn.example.com/clip.mp4');
+  assert.equal(download.headers.authorization, undefined, 'the token never goes to the file\'s server');
+  const [post] = callsTo(fetch, 'POST', `/v2/blog/${ACME}/posts`);
+  assert.match(post.headers['content-type'], /^multipart\/form-data; boundary=/);
+  const form = new TextDecoder('latin1').decode(post.body);
+  const json = JSON.parse(/name="json"\r\nContent-Type: application\/json\r\n\r\n(.*)\r\n/.exec(form)[1]);
+  assert.deepEqual(json.content, [
+    { type: 'text', text: 'A new model' },
+    { type: 'video', media: { type: 'video/mp4', identifier: 'video', width: 1080, height: 1920 } },
+  ]);
+  assert.match(form, /name="video"; filename="video\.mp4"\r\nContent-Type: video\/mp4\r\n\r\n/);
+  assert.ok(form.indexOf('name="json"') < form.indexOf('name="video"'), 'the JSON goes first');
+  const start = form.indexOf('Content-Type: video/mp4\r\n\r\n') + 'Content-Type: video/mp4\r\n\r\n'.length;
+  assert.equal(Buffer.compare(Buffer.from(post.body.subarray(start, start + file.length)), Buffer.from(file)), 0, 'the file goes as downloaded');
+  assert.deepEqual(payload.video, { uploaded_bytes: file.length, width: 1080, height: 1920 });
+
+  // A version 1 track header, not turned.
+  const wide = setup({ media: () => bytesResponse(200, mp4({ version: 1, width: 1280, height: 720 })) });
+  await callTool(wide.module, 'create_post', { video_url: 'https://cdn.example.com/wide.mp4' }, wide.ctx);
+  const wideForm = new TextDecoder('latin1').decode(callsTo(wide.fetch, 'POST', `/v2/blog/${ACME}/posts`)[0].body);
+  assert.deepEqual(JSON.parse(/name="json"\r\nContent-Type: application\/json\r\n\r\n(.*)\r\n/.exec(wideForm)[1]).content, [
+    { type: 'video', media: { type: 'video/mp4', identifier: 'video', width: 1280, height: 720 } },
+  ]);
+});
+
+test('video_url refuses a MOV file and anything that is not a video before anything is posted; update_post takes it like create_post', async () => {
+  for (const [bytes, message] of [
+    [mp4({ width: 2, height: 2 }, 'qt  '), /The video is a MOV file, and Tumblr's API takes MP4 videos: give an MP4, or the link of a video page Tumblr embeds\. Nothing was sent\./],
+    [new TextEncoder().encode('<html></html>'), /The video URL did not return an MP4 video, and is not the link of a video page Tumblr embeds\. Nothing was sent\./],
+  ]) {
+    const { module, fetch, ctx } = setup({ media: () => bytesResponse(200, bytes) });
+    const { payload, isError } = await callTool(module, 'create_post', { video_url: 'https://cdn.example.com/clip' }, ctx);
+    assert.equal(isError, true);
+    assert.match(payload.error, message);
+    assert.equal(callsTo(fetch, 'POST', `/v2/blog/${ACME}/posts`).length, 0);
+  }
+  const { module, fetch, ctx } = setup();
+  const both = await callTool(module, 'update_post', { post_id: '1', video_url: 'https://youtu.be/aqz-KE-bpKQ', replace_blocks: [{ index: 0, block: { type: 'text', text: 'x' } }] }, ctx);
+  assert.match(both.payload.error, /Give replace_blocks, or new content \(content, or text, video_url, images and link_url\), not both/);
+  assert.equal(fetch.calls.length, 0);
 });
