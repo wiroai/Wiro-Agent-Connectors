@@ -233,33 +233,61 @@ test('create_video_pin downloads the video, uploads it to the storage with every
   assert.deepEqual(callsTo(fetch, 'POST', '/v5/pins')[0].json, {
     board_id: '549755885175', title: 'Clip', link: 'https://www.example.com/clip', media_source: { source_type: 'video_id', media_id: '12345', cover_image_key_frame_time: 2 },
   });
+  assert.equal(payload.done, true);
   assert.equal(payload.media_id, '12345');
   assert.equal(payload.url, 'https://www.pinterest.com/pin/813744226420795900/');
 });
 
-test('a video still processing hands back its media_id, and a later call with it creates the Pin without uploading again', async () => {
+test('a video still processing when the call\'s time runs out answers done: false with its media_id, and a later call with it creates the Pin without uploading again', async () => {
   let status = 'processing';
   const { module, context, fetch, ctx } = setup({
     media: () => bytesResponse(200, MP4),
     'POST /v5/media': () => jsonResponse(201, fixture(import.meta.url, 'media-registered.json')),
-    'UPLOAD POST /': () => new Response(null, { status: 204 }),
+    'UPLOAD POST /': () => {
+      advance(25_000);
+      return new Response(null, { status: 204 });
+    },
     'GET /v5/media/12345': () => {
-      advance(200_000);
+      advance(4_000);
       return jsonResponse(200, { media_id: '12345', status });
     },
   });
   const advance = controlClock(context);
   const first = await callTool(module, 'create_video_pin', { board_id: '1', video_url: 'https://videos.example.com/clip.mp4', cover_image_url: 'https://cdn.example.com/cover.jpg' }, ctx);
-  assert.equal(first.isError, true);
-  assert.equal(first.payload.outcome, undefined);
-  assert.match(first.payload.error, /Pinterest is still processing the video \(media_id 12345\)\. No Pin was created yet: call create_video_pin again in a minute or two with media_id "12345"/);
+  assert.equal(first.isError, false, first.payload.error);
+  assert.deepEqual(first.payload, {
+    done: false,
+    media_id: '12345',
+    status: 'processing',
+    next: 'Pinterest is still processing the video, and no Pin was created yet: call create_video_pin again in a minute with media_id "12345" '
+      + 'instead of video_url, and the same Pin fields. The video is not uploaded again.',
+  });
+  // The upload took 25 of the call's 40 seconds; the status reads and the pauses between them use the rest, and no more.
+  const reads = callsTo(fetch, 'GET', '/v5/media/12345').length;
+  assert.ok(reads >= 2 && reads <= 4, `${reads} status reads`);
   assert.equal(callsTo(fetch, 'POST', '/v5/pins').length, 0);
 
   status = 'succeeded';
   const second = await callTool(module, 'create_video_pin', { board_id: '1', media_id: '12345', cover_image_url: 'https://cdn.example.com/cover.jpg' }, ctx);
   assert.equal(second.isError, false, second.payload.error);
+  assert.equal(second.payload.done, true);
   assert.equal(callsTo(fetch, 'POST', '/v5/media').length, 1, 'uploaded once');
   assert.deepEqual(callsTo(fetch, 'POST', '/v5/pins')[0].json.media_source, { source_type: 'video_id', media_id: '12345', cover_image_url: 'https://cdn.example.com/cover.jpg' });
+});
+
+test('a call that starts late in its time with media_id reads the status once and answers done: false', async () => {
+  const { module, context, fetch, ctx } = setup({
+    'GET /v5/media/12345': () => {
+      advance(45_000);
+      return jsonResponse(200, { media_id: '12345', status: 'processing' });
+    },
+  });
+  const advance = controlClock(context);
+  const { payload, isError } = await callTool(module, 'create_video_pin', { board_id: '1', media_id: '12345', cover_image_key_frame_time: 1 }, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.equal(payload.done, false);
+  assert.equal(payload.media_id, '12345');
+  assert.equal(fetch.calls.length, 1, 'one status read, no Pin');
 });
 
 test('create_video_pin refuses a bad video, a failed processing, and missing or doubled arguments', async () => {
