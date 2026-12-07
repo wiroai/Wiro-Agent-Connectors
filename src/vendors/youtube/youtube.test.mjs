@@ -239,7 +239,8 @@ test('update_video refuses a video of a channel outside the choice, and warns wh
 
   const locked = setup(youtube({ [`PUT ${API}/youtube/v3/videos`]: () => jsonResponse(200, fx('videos.json').items[1]) }));
   const kept = await callTool(locked.module, 'update_video', { video_id: V2, privacy_status: 'public' }, locked.ctx);
-  assert.match(kept.payload.warning, /YouTube kept the video private although public was asked: videos uploaded through a Google Cloud project that has not passed the YouTube API audit/);
+  assert.match(kept.payload.warning, /The video is still private although public was asked: YouTube kept it private for a reason YouTube Studio shows/);
+  assert.doesNotMatch(kept.payload.warning, /audit/);
 });
 
 test('upload_video reads the file by byte range, opens a resumable session and sends a small video in one part', async () => {

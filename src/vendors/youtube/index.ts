@@ -67,11 +67,13 @@ const MIB = 1024 * 1024;
 const MAX_OFFSET = 100_000;
 const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
 const VIDEO_PARTS = 'snippet,statistics,contentDetails,status';
+/** Why a video stays private against the request. Uploads through unaudited projects are no longer kept private (2 November 2026). */
+const KEPT_PRIVATE = 'YouTube kept it private for a reason YouTube Studio shows, such as the channel\'s own settings or a restriction on '
+  + 'the video. Do not upload it again.';
 const UPLOAD_NOTE =
   'YouTube processes the video for a few minutes. A vertical or square video of 3 minutes or less becomes a Short '
-  + '(https://youtube.com/shorts/VIDEO_ID). If get_videos later shows it private although public or unlisted was asked, YouTube '
-  + 'locked it: videos uploaded through a Google Cloud project that has not passed the YouTube API audit stay private '
-  + '(audit form: https://support.google.com/youtube/contact/yt_api_form). Do not upload it again.';
+  + '(https://youtube.com/shorts/VIDEO_ID). If get_videos later shows it private although public or unlisted was asked, '
+  + KEPT_PRIVATE;
 
 const CHANNEL_ID: Schema = {
   type: 'string',
@@ -901,7 +903,7 @@ const connector = defineConnector({
         const saved = trimVideo(data);
         const asked = args.privacy_status;
         if ((asked === 'public' || asked === 'unlisted') && saved['privacy_status'] === 'private') {
-          saved['warning'] = `YouTube kept the video private although ${asked} was asked: ${UPLOAD_NOTE.slice(UPLOAD_NOTE.indexOf('videos uploaded'))}`;
+          saved['warning'] = `The video is still private although ${asked} was asked: ${KEPT_PRIVATE}`;
         }
         return saved;
       },
