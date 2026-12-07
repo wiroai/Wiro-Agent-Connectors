@@ -25,8 +25,11 @@ const API = 'https://api.pinterest.com';
 const UPLOAD = 'https://pinterest-media-upload.s3-accelerate.amazonaws.com';
 const DAY = 86_400_000;
 const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
-/** How long create_video_pin waits for Pinterest to process an upload before it hands back the media id. */
-const VIDEO_WAIT_MS = 120_000;
+/**
+ * Hosts end a call after about a minute. create_video_pin stops waiting for Pinterest to process
+ * a video this long after the call began (download and upload included), and hands back the media id.
+ */
+const VIDEO_BUDGET_MS = 40_000;
 const ID = { type: 'string' as const, pattern: '^\\d{1,30}$' };
 const PIN_METRICS = ['IMPRESSION', 'OUTBOUND_CLICK', 'PIN_CLICK', 'SAVE', 'SAVE_RATE', 'TOTAL_COMMENTS', 'TOTAL_REACTIONS', 'USER_FOLLOW', 'PROFILE_VISIT',
   'VIDEO_MRC_VIEW', 'VIDEO_10S_VIEW', 'QUARTILE_95_PERCENT_VIEW', 'VIDEO_V50_WATCH_TIME', 'VIDEO_START', 'VIDEO_AVG_WATCH_TIME'] as const;
@@ -310,16 +313,16 @@ async function uploadVideo(h: ToolHelpers, videoUrl: string): Promise<string> {
   return mediaId;
 }
 
-/** Waits until Pinterest has processed an upload: "succeeded", or "processing" when the wait ran out. */
-async function waitForVideo(h: ToolHelpers, mediaId: string): Promise<'succeeded' | 'processing'> {
-  const deadline = Date.now() + VIDEO_WAIT_MS;
+/** Waits until Pinterest has processed an upload: "succeeded", or "processing" when the call's time ran out first. */
+async function waitForVideo(h: ToolHelpers, mediaId: string, deadline: number): Promise<'succeeded' | 'processing'> {
   const cancelled = `The call was cancelled while Pinterest was processing the video (media_id ${mediaId}). No Pin was created.`;
   for (let attempt = 0; ; attempt++) {
     const { data } = await api(h, { path: `/v5/media/${mediaId}`, errors: { 404: `Pinterest found no upload ${mediaId}` } });
     if (data?.status === 'succeeded') return 'succeeded';
     if (data?.status === 'failed') throw new ToolFailure(`Pinterest could not process the video (media_id ${mediaId}). No Pin was created: check the video's format and length.`);
-    if (Date.now() >= deadline) return 'processing';
-    await pause(Math.min(1000 * 2 ** attempt, 10_000), h.ctx.signal, cancelled);
+    const left = deadline - Date.now();
+    if (left < 1000) return 'processing';
+    await pause(Math.min(1000 * 2 ** attempt, 10_000, left), h.ctx.signal, cancelled);
   }
 }
 
@@ -516,15 +519,17 @@ const connector = defineConnector({
       title: 'Create a Pinterest video Pin',
       description:
         'Creates a video Pin on a board: downloads the MP4 or MOV video from a public https URL, uploads it to Pinterest, waits while '
-        + 'Pinterest processes it, then creates the Pin with a cover (an image URL, or a moment of the video in seconds). When '
-        + 'processing takes longer, it answers with the media_id: call again with media_id instead of video_url. Needs an app with '
-        + `Standard access. Videos up to ${formatNumber(MAX_VIDEO_BYTES)} bytes as Pinterest allows, less where the host caps downloads.`,
+        + `Pinterest processes it (up to ${VIDEO_BUDGET_MS / 1000} seconds into the call), then creates the Pin with a cover (an image URL, `
+        + 'or a moment of the video in seconds) and answers with done: true. When processing takes longer, it answers with done: false '
+        + 'and the media_id, and creates no Pin yet: call again with media_id instead of video_url and the same Pin fields; the video is '
+        + 'not uploaded again. Needs an app with Standard access. Videos up to '
+        + `${formatNumber(MAX_VIDEO_BYTES)} bytes as Pinterest allows, less where the host caps downloads.`,
       inputSchema: {
         type: 'object',
         properties: {
           ...PIN_FIELDS,
           video_url: { type: 'string', format: 'uri', pattern: '^https://', maxLength: 2048, description: 'A public https URL of the MP4 or MOV video.' },
-          media_id: { ...ID, description: 'A video already uploaded by an earlier call that was still processing, instead of video_url.' },
+          media_id: { ...ID, description: 'Instead of video_url: the media_id of a video an earlier call uploaded and answered done: false for.' },
           cover_image_url: { type: 'string', format: 'uri', pattern: '^https://', maxLength: 2048, description: 'A public https URL of the cover image.' },
           cover_image_key_frame_time: { type: 'integer', minimum: 0, description: 'Instead of cover_image_url: the second of the video to use as the cover.' },
         },
@@ -532,16 +537,20 @@ const connector = defineConnector({
         additionalProperties: false,
       },
       async run(args: PinArgs & { video_url?: string; media_id?: string; cover_image_url?: string; cover_image_key_frame_time?: number }, h) {
+        const started = Date.now();
         if (!args.video_url === !args.media_id) throw new ToolFailure('Give video_url for a new video, or media_id for one uploaded before, not both. Nothing was changed.');
         if ((args.cover_image_url === undefined) === (args.cover_image_key_frame_time === undefined)) {
           throw new ToolFailure('A video Pin needs a cover: give cover_image_url or cover_image_key_frame_time (one of them). Nothing was changed.');
         }
         const mediaId = args.media_id ?? await uploadVideo(h, args.video_url as string);
-        if (await waitForVideo(h, mediaId) === 'processing') {
-          throw new ToolFailure(
-            `Pinterest is still processing the video (media_id ${mediaId}). No Pin was created yet: call create_video_pin again in a minute `
-              + `or two with media_id "${mediaId}" and the same Pin fields, instead of video_url.`,
-          );
+        if (await waitForVideo(h, mediaId, started + VIDEO_BUDGET_MS) === 'processing') {
+          return {
+            done: false,
+            media_id: mediaId,
+            status: 'processing',
+            next: `Pinterest is still processing the video, and no Pin was created yet: call create_video_pin again in a minute with media_id `
+              + `"${mediaId}" instead of video_url, and the same Pin fields. The video is not uploaded again.`,
+          };
         }
         const pin = await createPin(h, args, compact({
           source_type: 'video_id',
@@ -549,7 +558,7 @@ const connector = defineConnector({
           cover_image_url: args.cover_image_url,
           cover_image_key_frame_time: args.cover_image_key_frame_time,
         }));
-        return { ...pin, media_id: mediaId };
+        return { done: true, ...pin, media_id: mediaId };
       },
     },
     {

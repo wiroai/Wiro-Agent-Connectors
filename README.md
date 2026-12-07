@@ -850,7 +850,7 @@ Every tool carries honest MCP annotations, derived from what it does: a read too
 | `list_pins` | read | Pins on a board, in a section, or all of yours, newest first, optionally with their 90-day and lifetime numbers. |
 | `get_pin` | read | One Pin, optionally with its numbers. |
 | `create_pin` | create | An image Pin from a public https URL of a PNG or JPEG, on a board or section, with title (100), description (800), link and alt text (500), and Pinterest's AI disclosure when it applies. |
-| `create_video_pin` | create | A video Pin: downloads the MP4 or MOV, uploads it to Pinterest, waits while it is processed, then creates the Pin with a cover image or a frame. When processing takes longer it returns the `media_id` to finish with later, without uploading again. |
+| `create_video_pin` | create | A video Pin: downloads the MP4 or MOV, uploads it to Pinterest, waits while it is processed (up to 40 seconds into the call), then creates the Pin with a cover image or a frame (`done: true`). When processing takes longer it answers `done: false` with the `media_id`: a later call with `media_id` creates the Pin, without uploading again. |
 | `create_board` | create | A public board. |
 | `create_board_section` | create | A section in a board. |
 | `delete_pin` | delete | Deletes one of your Pins. |

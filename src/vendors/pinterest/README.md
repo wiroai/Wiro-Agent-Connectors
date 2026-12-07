@@ -33,7 +33,7 @@ The host signs in with your app and refreshes the token (an access token lasts 3
 | `list_pins` | read | Pins on a board, in a section, or all of yours, newest first, optionally with their 90-day and lifetime numbers. |
 | `get_pin` | read | One Pin, optionally with its numbers. |
 | `create_pin` | create | An image Pin from a public https URL of a PNG or JPEG, on a board or section, with title (100), description (800), link and alt text (500), and Pinterest's AI disclosure when it applies. |
-| `create_video_pin` | create | A video Pin: downloads the MP4 or MOV, uploads it to Pinterest, waits while it is processed, then creates the Pin with a cover image or a frame. When processing takes longer it returns the `media_id` to finish with later, without uploading again. |
+| `create_video_pin` | create | A video Pin: downloads the MP4 or MOV, uploads it to Pinterest, waits while it is processed (up to 40 seconds into the call), then creates the Pin with a cover image or a frame (`done: true`). When processing takes longer it answers `done: false` with the `media_id`: a later call with `media_id` creates the Pin, without uploading again. |
 | `create_board` | create | A public board. |
 | `create_board_section` | create | A section in a board. |
 | `delete_pin` | delete | Deletes one of your Pins. |
@@ -46,6 +46,7 @@ The host signs in with your app and refreshes the token (an access token lasts 3
 
 - Creating Pins and boards needs Standard access (see above). Trial apps have 1,000 requests a day; Standard apps have per-minute limits.
 - Pins: title up to 100 characters, description 800, alt text 500, link 2,048. Images up to 20 MB, PNG or JPEG; 2:3 (1000 x 1500) shows best. Videos up to 2 GB as Pinterest allows, or less where the host caps downloads.
+- A video Pin waits for Pinterest's processing until 40 seconds into the call, so the call ends before a host's one-minute limit. A video still processing then answers `done: false` with its `media_id`, and no Pin yet: call `create_video_pin` again a minute later with `media_id` (instead of `video_url`) and the same Pin fields.
 - Pinterest publishes at once: there is no scheduling. A Pin on a public board is public. An account can have up to 2,000 boards; boards created here are public.
 - Analytics: dates are UTC; the start can be at most 90 days back and a range at most 90 days long (default: the last 30 days ending yesterday). A metric Pinterest leaves out has no data yet, which is not zero, and the newest days can still change.
 
