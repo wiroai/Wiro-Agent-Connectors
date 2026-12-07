@@ -21,13 +21,17 @@ import {
   type ApiResponse,
   type ToolHelpers,
 } from '../../core/index.js';
-import { imageSize, multipart, sniffImage, type FormPart } from './media.js';
+import { imageSize, multipart, sniffImage, sniffVideo, videoSize, type FormPart } from './media.js';
 
 const STATES = ['draft', 'published', 'queue', 'private'] as const;
 type PostState = (typeof STATES)[number];
 const MAX_TEXT_BLOCK = 4096;
 const MAX_IMAGES = 30;
 const MAX_LINKS = 10;
+/** Video blocks a post may have: linked videos and at most one uploaded. */
+const MAX_VIDEOS = 10;
+/** Tumblr's own cap on an uploaded video; hosts cap downloads lower. */
+const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_GIF_BYTES = 10 * 1024 * 1024;
 /** The most one post downloads with upload_images, all its images together. */
@@ -42,8 +46,9 @@ const POST_ID = { type: 'string' as const, pattern: '^\\d{1,25}$', description: 
 // Tumblr's own reason (its errors[].detail) does not reach these messages, so
 // each names every cause Tumblr documents for its status.
 const ERRORS = {
-  400: 'Tumblr did not accept the request: the post\'s JSON, a content block or the layout may not be valid, an image may be in a format or at an address Tumblr cannot use, or publish_on may not be in the future',
-  403: 'Tumblr refused: the account may not use this blog (as when it left a group blog, or the blog was deleted), or a Tumblr limit was reached: 250 posts or 250 image uploads a day, or a full queue of 1,000 posts',
+  400: 'Tumblr did not accept the request: the post\'s JSON, a content block or the layout may not be valid, an image or video may be in a format or at an address Tumblr cannot use, or publish_on may not be in the future',
+  403: 'Tumblr refused: the account may not use this blog (as when it left a group blog, or the blog was deleted), or a Tumblr limit was reached: 250 posts or 250 image uploads a day, '
+    + '20 uploaded videos or 60 minutes of them a day, or a full queue of 1,000 posts; or the account\'s last uploaded video is still being processed, and the next one can go once it is done',
   404: 'Tumblr found no such blog or post',
 };
 
@@ -61,10 +66,20 @@ const CONTENT_FIELDS = {
     minItems: 1,
     maxItems: 100,
     items: { type: 'object' as const, description: 'One Neue Post Format block, such as {"type": "text", "text": "..."}.' },
-    description: 'The post as Neue Post Format blocks, for full control (text with subtype and formatting, link, image with alt_text). Instead of text, images and link_url.',
+    description: 'The post as Neue Post Format blocks, for full control (text with subtype and formatting, link, image with alt_text, video with url and provider). Instead of text, video_url, images and link_url.',
   },
   layout: { type: 'array' as const, maxItems: 20, items: { type: 'object' as const }, description: 'Neue Post Format layout objects, with content.' },
   text: { type: 'string' as const, maxLength: 200000, description: 'The text; a blank line starts a new paragraph (each up to 4,096 characters).' },
+  video_url: {
+    type: 'string' as const,
+    format: 'uri' as const,
+    pattern: '^https://',
+    maxLength: 2000,
+    description:
+      'A video after the text. The link of a video\'s page on a site whose player Tumblr embeds goes in as that player. Any other '
+      + 'https URL must give an MP4 file: it is downloaded and uploaded with the post as a Tumblr video (one a post; 20 videos and 60 '
+      + 'minutes of them a day).',
+  },
   images: {
     type: 'array' as const,
     minItems: 1,
@@ -128,6 +143,7 @@ interface ContentArgs {
   content?: Array<Record<string, unknown>>;
   layout?: Array<Record<string, unknown>>;
   text?: string;
+  video_url?: string;
   images?: ImageArg[];
   link_url?: string;
   upload_images: boolean;
@@ -229,24 +245,76 @@ function checkBlock(block: Record<string, unknown>, where: string): string {
 function checkBlocks(blocks: Array<Record<string, unknown>>): void {
   let images = 0;
   let links = 0;
+  let videos = 0;
   blocks.forEach((block, index) => {
     const type = checkBlock(block, `content[${index}]`);
     if (type === 'image') images++;
     else if (type === 'link') links++;
+    else if (type === 'video') videos++;
   });
   if (images > MAX_IMAGES) throw new ToolFailure(`The post has ${images} images; Tumblr allows ${MAX_IMAGES}. Nothing was sent.`);
   if (links > MAX_LINKS) throw new ToolFailure(`The post has ${links} link blocks; Tumblr allows ${MAX_LINKS}. Nothing was sent.`);
+  if (videos > MAX_VIDEOS) throw new ToolFailure(`The post has ${videos} video blocks; Tumblr allows ${MAX_VIDEOS}. Nothing was sent.`);
 }
 
 interface BuiltContent {
   content: Array<Record<string, unknown>>;
   files: FormPart[];
+  /** What became of video_url: the link embedded, or the uploaded file's size. */
+  video?: Record<string, unknown>;
 }
 
-/** The post's blocks from the arguments, with its image files when they are uploaded. */
+const NO_VIDEO_THERE = 'The link names no single video on its site: give the link of the video\'s own page. Nothing was sent.';
+const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be', 'www.youtube-nocookie.com', 'youtube-nocookie.com']);
+const VIMEO_HOSTS = new Set(['vimeo.com', 'www.vimeo.com', 'player.vimeo.com']);
+
+/** A YouTube video's id from its link (watch, youtu.be, Shorts, embed or live), else undefined. */
+function youtubeId(url: URL): string | undefined {
+  const id = url.hostname === 'youtu.be'
+    ? url.pathname.split('/')[1]
+    : url.pathname === '/watch' ? url.searchParams.get('v') ?? undefined : /^\/(?:shorts|embed|live|v)\/([^/]+)/.exec(url.pathname)?.[1];
+  return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : undefined;
+}
+
+/** The video block for video_url: an embedded YouTube or Vimeo video, or an MP4 downloaded to upload with the post. Tool texts name neither site. */
+async function videoBlock(h: ToolHelpers, videoUrl: string): Promise<{ block: Record<string, unknown>; file?: FormPart; video: Record<string, unknown> }> {
+  const url = new URL(videoUrl);
+  const host = url.hostname.toLowerCase();
+  if (YOUTUBE_HOSTS.has(host)) {
+    const id = youtubeId(url);
+    if (!id) throw new ToolFailure(NO_VIDEO_THERE);
+    // The plain watch link, which Tumblr's own example uses, for any of YouTube's link forms.
+    const link = `https://www.youtube.com/watch?v=${id}`;
+    return { block: { type: 'video', provider: 'youtube', url: link }, video: { embedded_url: link } };
+  }
+  if (VIMEO_HOSTS.has(host)) {
+    // The player's address becomes the video's page, with an unlisted video's hash.
+    const player = host === 'player.vimeo.com' ? /^\/video\/(\d+)\/?$/.exec(url.pathname)?.[1] : undefined;
+    const hash = url.searchParams.get('h');
+    const link = player ? `https://vimeo.com/${player}${hash && /^[0-9a-f]{6,20}$/i.test(hash) ? `/${hash}` : ''}` : url.href;
+    if (!/^https:\/\/(?:www\.)?vimeo\.com\/(?:.+\/)?\d+(?:\/[0-9a-f]{6,20})?\/?(?:[?#].*)?$/i.test(link)) {
+      throw new ToolFailure(NO_VIDEO_THERE);
+    }
+    return { block: { type: 'video', provider: 'vimeo', url: link }, video: { embedded_url: link } };
+  }
+  const { bytes } = await h.media(url.href, { what: 'video', maxBytes: MAX_VIDEO_BYTES, accept: 'video/mp4' });
+  const format = sniffVideo(bytes);
+  if (format === 'mov') {
+    throw new ToolFailure('The video is a MOV file, and Tumblr\'s API takes MP4 videos: give an MP4, or the link of a video page Tumblr embeds. Nothing was sent.');
+  }
+  if (format !== 'mp4') throw new ToolFailure('The video URL did not return an MP4 video, and is not the link of a video page Tumblr embeds. Nothing was sent.');
+  const size = videoSize(bytes);
+  return {
+    block: { type: 'video', media: compact({ type: 'video/mp4', identifier: 'video', width: size?.width, height: size?.height }) },
+    file: { name: 'video', filename: 'video.mp4', contentType: 'video/mp4', bytes },
+    video: compact({ uploaded_bytes: bytes.length, width: size?.width, height: size?.height }),
+  };
+}
+
+/** The post's blocks from the arguments, with the image and video files it uploads. */
 async function buildContent(h: ToolHelpers, args: ContentArgs): Promise<BuiltContent | undefined> {
-  const simple = args.text !== undefined || args.images !== undefined || args.link_url !== undefined;
-  if (args.content && simple) throw new ToolFailure('Give content, or text, images and link_url, not both. Nothing was sent.');
+  const simple = args.text !== undefined || args.video_url !== undefined || args.images !== undefined || args.link_url !== undefined;
+  if (args.content && simple) throw new ToolFailure('Give content, or text, video_url, images and link_url, not both. Nothing was sent.');
   if (args.layout && !args.content) throw new ToolFailure('layout goes with content. Nothing was sent.');
   if (args.content) {
     checkBlocks(args.content);
@@ -262,6 +330,13 @@ async function buildContent(h: ToolHelpers, args: ContentArgs): Promise<BuiltCon
     content.push({ type: 'text', text: paragraph });
   });
   const files: FormPart[] = [];
+  let video: Record<string, unknown> | undefined;
+  if (args.video_url !== undefined) {
+    const made = await videoBlock(h, args.video_url);
+    content.push(made.block);
+    if (made.file) files.push(made.file);
+    video = made.video;
+  }
   let downloaded = 0;
   for (const [index, image] of (args.images ?? []).entries()) {
     let media: Record<string, unknown>;
@@ -289,11 +364,11 @@ async function buildContent(h: ToolHelpers, args: ContentArgs): Promise<BuiltCon
     content.push(compact({ type: 'image', media: [media], alt_text: image.alt_text, caption: image.caption || undefined }));
   }
   if (args.link_url) content.push({ type: 'link', url: args.link_url });
-  if (!content.length) throw new ToolFailure('The post has no content: give text, images, link_url or content. Nothing was sent.');
-  return { content, files };
+  if (!content.length) throw new ToolFailure('The post has no content: give text, video_url, images, link_url or content. Nothing was sent.');
+  return video ? { content, files, video } : { content, files };
 }
 
-/** A JSON body, or a multipart one with the post's JSON and its image files. */
+/** A JSON body, or a multipart one with the post's JSON and its image and video files. */
 function postBody(body: Record<string, unknown>, files: FormPart[]): Pick<ApiRequest, 'json' | 'body' | 'contentType'> {
   if (!files.length) return { json: body };
   const form = multipart([{ name: 'json', value: JSON.stringify(body), contentType: 'application/json' }, ...files]);
@@ -513,10 +588,11 @@ const connector = defineConnector({
       check: 'list_posts',
       title: 'Create a Tumblr post',
       description:
-        'Creates a post on a blog, as a draft by default (state draft): text in paragraphs, images with alt text (by URL, or uploaded '
-        + 'with upload_images), a link block, or Neue Post Format content blocks, with tags. state published posts it now, queue adds '
-        + 'it to the queue (at publish_on, or the blog\'s queue times), private keeps it to the blog. Returns its id, and its link once '
-        + 'published. Tumblr allows 250 posts a day per account.',
+        'Creates a post on a blog, as a draft by default (state draft): text in paragraphs, a video (a video page link it embeds, '
+        + 'or an MP4 it uploads), images with alt text (by URL, or uploaded with upload_images), a link block, or Neue Post Format '
+        + 'content blocks, with tags. state published posts it now, queue adds it to the queue (at publish_on, or the blog\'s queue '
+        + 'times), private keeps it to the blog. Returns its id, and its link once published. Tumblr allows 250 posts a day per account, '
+        + 'and 20 uploaded videos.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -531,7 +607,7 @@ const connector = defineConnector({
         const publishOn = args.publish_on !== undefined ? futureTime(args.publish_on) : undefined;
         const blog = await resolveBlog(h, args.blog_id);
         const built = await buildContent(h, args);
-        if (!built) throw new ToolFailure('The post has no content: give text, images, link_url or content. Nothing was sent.');
+        if (!built) throw new ToolFailure('The post has no content: give text, video_url, images, link_url or content. Nothing was sent.');
         const body = compact({
           content: built.content,
           layout: args.layout,
@@ -550,7 +626,7 @@ const connector = defineConnector({
           throw error;
         }
         const id = idFrom(data?.response?.id_string) ?? idFrom(data?.response?.id);
-        const result: Record<string, unknown> = compact({ id, blog, state: data?.response?.state ?? args.state, publish_on: publishOn });
+        const result: Record<string, unknown> = compact({ id, blog, state: data?.response?.state ?? args.state, publish_on: publishOn, video: built.video });
         if (id && args.state === 'published') {
           Object.assign(result, await readLink(h, blog, id, 'created'));
         } else if (id && !blog.startsWith('t:') && (args.state === 'draft' || args.state === 'queue')) {
@@ -567,7 +643,7 @@ const connector = defineConnector({
       description:
         'Changes a post: its state (publish a draft with state published, or queue it with publish_on), its tags, or its content. '
         + 'Tumblr replaces a post whole, so the tool reads the post first and keeps what is not given. replace_blocks changes single '
-        + 'blocks by their index and keeps the rest and the layout; content (or text, images and link_url) replaces all blocks, and '
+        + 'blocks by their index and keeps the rest and the layout; content (or text, video_url, images and link_url) replaces all blocks, and '
         + 'content must have as many blocks as the post has unless replace_all is true. A scheduled post keeps its time, and a queued '
         + 'post its place, unless publish_on is given. Tumblr gives a draft or a queued post a new id when it publishes it: use the id '
         + 'this returns. Editing a published post changes it live. Older posts not made in the Neue Post Format must be edited on Tumblr.',
@@ -585,8 +661,8 @@ const connector = defineConnector({
       },
       async run(args: UpdateArgs, h) {
         const blog = await resolveBlog(h, args.blog_id);
-        if (args.replace_blocks && (args.content || args.text !== undefined || args.images || args.link_url !== undefined)) {
-          throw new ToolFailure('Give replace_blocks, or new content (content, or text, images and link_url), not both. Nothing was changed.');
+        if (args.replace_blocks && (args.content || args.text !== undefined || args.video_url !== undefined || args.images || args.link_url !== undefined)) {
+          throw new ToolFailure('Give replace_blocks, or new content (content, or text, video_url, images and link_url), not both. Nothing was changed.');
         }
         args.replace_blocks?.forEach((item, index) => checkBlock(item.block, `replace_blocks[${index}].block`));
         const built = await buildContent(h, args);
@@ -655,7 +731,7 @@ const connector = defineConnector({
             path,
             ...postBody(body, built?.files ?? []),
             write: true,
-            errors: { 400: 'Tumblr did not accept the edit: the post may be an older one that must be edited on Tumblr, or a content block, the layout, an image or publish_on may not be valid' },
+            errors: { 400: 'Tumblr did not accept the edit: the post may be an older one that must be edited on Tumblr, or a content block, the layout, an image, a video or publish_on may not be valid' },
           }));
         } catch (error) {
           if (error instanceof OutcomeUnknown && publishing) {
@@ -676,6 +752,7 @@ const connector = defineConnector({
           publish_on: publishOn,
           tags: typeof body['tags'] === 'string' && body['tags'] ? body['tags'].split(',') : undefined,
           content_blocks: content.length,
+          video: built?.video,
         });
         if (state === 'published') Object.assign(result, await readLink(h, blog, id, publishing ? 'published' : 'changed'));
         return result;

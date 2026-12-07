@@ -1,6 +1,6 @@
 # Tumblr connector
 
-Posting to [Tumblr](https://www.tumblr.com) blogs through the Tumblr API v2 and the Neue Post Format, with the OAuth 2 access token of your own Tumblr app: posts with text, images with alt text (by URL or uploaded), a link and tags, saved as drafts by default; publishing, queueing and scheduling; edits; a blog's published posts with their note counts, its drafts and its queue; deletes; and the rest of the API, on the blogs you choose.
+Posting to [Tumblr](https://www.tumblr.com) blogs through the Tumblr API v2 and the Neue Post Format, with the OAuth 2 access token of your own Tumblr app: posts with text, a video (a YouTube or Vimeo link, or an uploaded MP4), images with alt text (by URL or uploaded), a link and tags, saved as drafts by default; publishing, queueing and scheduling; edits; a blog's published posts with their note counts, its drafts and its queue; deletes; and the rest of the API, on the blogs you choose.
 
 Credential check: `list_blogs` (a read tool that needs no arguments).
 
@@ -36,7 +36,7 @@ With blogs chosen, every tool refuses any other blog before sending anything, an
 | `list_blogs` | read | The blogs the account can post to, with their ids, names, titles and addresses. The `blogs` picker's tool. |
 | `list_posts` | read | A blog's published posts (newest first, with link, note count and tags, optionally by tag), its drafts, or its queue with each post's time. |
 | `get_post` | read | One post in the Neue Post Format: state, tags, a scheduled post's time, layout and content blocks. A long post comes in parts, block by block, with a cursor; no block is ever cut. |
-| `create_post` | create | A post, as a draft by default: text in paragraphs, images with alt text (by URL, or downloaded and uploaded with `upload_images`), a link block, or Neue Post Format content blocks, with tags. `state` publishes it, queues it (at `publish_on` or the blog's queue times) or keeps it private. |
+| `create_post` | create | A post, as a draft by default: text in paragraphs, a video (`video_url`: a YouTube or Vimeo link it embeds, or an MP4 it downloads and uploads), images with alt text (by URL, or downloaded and uploaded with `upload_images`), a link block, or Neue Post Format content blocks, with tags. `state` publishes it, queues it (at `publish_on` or the blog's queue times) or keeps it private. |
 | `update_post` | update | Publishes, queues or edits a post: reads it first and keeps what is not given, since Tumblr replaces a post whole. `replace_blocks` changes single blocks by their index; `content` replaces them all, and must have as many blocks as the post unless `replace_all` is set. A scheduled post keeps its time and a queued post its place; a missing state is never guessed. Tumblr gives a published draft or queued post a new id: the tool returns it, with the post's link. |
 | `delete_post` | delete | Deletes a post. Tumblr has no trash. |
 | `api_get` | read | Any other GET of the API under `/v2/`, such as a blog's notes or followers. While blogs are chosen, a path must name one of them by its id. |
@@ -51,13 +51,15 @@ With blogs chosen, every tool refuses any other blog before sending anything, an
 - Tags: no `#` and no commas, up to 140 characters each; Tumblr search reads the first 30.
 - Only posts made in the Neue Post Format (and older text posts) can be edited here; Tumblr answers 400 for other older posts, which are edited on Tumblr.
 - Published posts are read with the access token alone, without the app's consumer key.
-- Videos and audio are not uploaded: put a link block to them instead.
+- Video, with `video_url` after the text: a YouTube or Vimeo link is embedded with that site's player, and nothing is downloaded; YouTube's link forms (watch, youtu.be, Shorts, embed) go as the plain watch link. Any other https URL must give an MP4 file, which is downloaded and uploaded with the post in the same request, as a Tumblr video sized as the file shows it (a turned phone video included).
+- Uploaded videos: one a post (10 video blocks in all), 20 a day and 60 minutes of them a day per account; Tumblr documents up to 500 MB and 10 minutes for one, and hosts cap downloads lower. MOV and other files are refused before anything is sent: Tumblr's API takes MP4. Tumblr processes a video after the post is made, and refuses the account's next video upload (HTTP 403) until that is done.
+- Audio is not uploaded: put a link block to it instead.
 
 <!--
 Rows for the main README.
 
 Connectors table:
-| `tumblr` | [Tumblr](https://www.tumblr.com) blogs: posts with text, images with alt text, links and tags as drafts first, publishing, the queue and scheduling, edits, published posts with note counts, drafts and the queue, deletes, and the rest of the API v2 | OAuth access token of your own Tumblr app | Available |
+| `tumblr` | [Tumblr](https://www.tumblr.com) blogs: posts with text, videos, images with alt text, links and tags as drafts first, publishing, the queue and scheduling, edits, published posts with note counts, drafts and the queue, deletes, and the rest of the API v2 | OAuth access token of your own Tumblr app | Available |
 
 Quick start table:
 | `tumblr` | `TUMBLR_ACCESS_TOKEN` | A current OAuth 2 access token of your own Tumblr app (tumblr.com/oauth/apps), with the scopes `basic`, `write` and `offline_access`. Account key: `blogs`. |
