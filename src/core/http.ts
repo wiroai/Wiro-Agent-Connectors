@@ -6,6 +6,9 @@ import { cleanVendorText, formatNumber, utf8Decode } from './text.js';
 /** The largest vendor API reply a module reads. */
 export const MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024;
 
+/** The most code points of a connector's errorDetails an error carries. */
+export const MAX_ERROR_DETAILS = 4000;
+
 const USER_AGENT = 'agent-connectors';
 const SAFE_METHODS = new Set(['GET', 'HEAD']);
 
@@ -81,6 +84,8 @@ export interface HttpEnvironment {
   credentialLabels: readonly string[];
   ctx: ToolContext;
   authHeaders(): Record<string, string>;
+  /** The connector's errorDetails, when it has one (see ConnectorDefinition). */
+  errorDetails?(data: unknown): string | undefined;
   log(text: string): void;
   onWriteSent(): void;
 }
@@ -211,41 +216,58 @@ export function createHttp(env: HttpEnvironment) {
     ? `Check that the ${andList(env.credentialLabels)} ${env.credentialLabels.length > 1 ? 'are' : 'is'} correct and still active.`
     : `Check that the ${label} credentials are correct and still active.`;
 
+  /** What the connector's errorDetails reads out of an error reply, as " <one clean line>", or "". */
+  function detailsOf(data: unknown): string {
+    if (!env.errorDetails || data === null || data === undefined) return '';
+    let details: unknown;
+    try {
+      details = env.errorDetails(data);
+    } catch {
+      // A module bug never hides the failure it was asked to explain.
+      env.log(`${env.vendor} ${env.tool} error details failed`);
+      return '';
+    }
+    const line = cleanVendorText(details, MAX_ERROR_DETAILS);
+    return line ? ` ${line}` : '';
+  }
+
   function failureFor(status: number, headers: Headers, data: unknown, request: ApiRequest): Error {
     const message = vendorMessage(data);
     // The vendor's words go before a sentence's own full stop, so drop theirs.
     const said = message ? `: ${message.replace(/[.!?。]+$/u, '')}` : '';
+    // The reply's details that its message leaves out (each error's code and field, say) follow the vendor's words.
+    const more = detailsOf(data);
     const retryAfter = retryAfterSeconds(headers);
     const code = vendorCode(data);
     const extra = { ...(code ? { vendorCode: code } : {}), ...(retryAfter !== undefined ? { retryAfter } : {}) };
     const custom = request.errors?.[status];
-    // A module's own sentence for a status keeps the status, the vendor's words and the outcome.
+    // A module's own sentence for a status keeps the status, the vendor's words and details, and the outcome.
     const withCustom = (fallback: string): string => (custom
-      ? `${custom.replace(/\.$/, '')} (HTTP ${status}).${message ? ` ${label} said: "${message}".` : ''}${nothingChanged}`
+      ? `${custom.replace(/\.$/, '')} (HTTP ${status}).${message ? ` ${label} said: "${message}".` : ''}${more}${nothingChanged}`
       : fallback);
 
     if (status >= 500) {
       if (request.write) {
         return new OutcomeUnknown(`${label} answered HTTP ${status}${said}, so it is not known whether the change was made.`);
       }
-      return new ToolFailure(withCustom(`${label} had a server error (HTTP ${status})${said}. Try again later.${nothingChanged}`), { status, ...extra });
+      return new ToolFailure(withCustom(`${label} had a server error (HTTP ${status})${said}.${more} Try again later.${nothingChanged}`), { status, ...extra });
     }
     if (status === 429) {
       return new ToolFailure(
-        `${label} rate limit reached (HTTP 429).${nothingChanged} `
+        `${label} rate limit reached (HTTP 429).${more}${nothingChanged} `
           + (retryAfter !== undefined ? `Retry after ${retryAfter} seconds.` : 'Wait a while before retrying.'),
         { status, ...extra },
       );
     }
     if (status === 401) {
       return new ToolFailure(
-        withCustom(`${label} rejected the credentials (HTTP 401)${said}. ${checkCredentials}${nothingChanged}`),
+        withCustom(`${label} rejected the credentials (HTTP 401)${said}.${more} ${checkCredentials}${nothingChanged}`),
         { status, ...extra },
       );
     }
-    if (status === 403) return new ToolFailure(withCustom(`${label} refused the request (HTTP 403)${said}.${nothingChanged}`), { status, ...extra });
-    if (status === 404) return new ToolFailure(withCustom(`${label} found nothing there (HTTP 404)${said}.${nothingChanged}`), { status, ...extra });
-    if (status >= 400) return new ToolFailure(withCustom(`${label} rejected the request (HTTP ${status})${said}.${nothingChanged}`), { status, ...extra });
+    if (status === 403) return new ToolFailure(withCustom(`${label} refused the request (HTTP 403)${said}.${more}${nothingChanged}`), { status, ...extra });
+    if (status === 404) return new ToolFailure(withCustom(`${label} found nothing there (HTTP 404)${said}.${more}${nothingChanged}`), { status, ...extra });
+    if (status >= 400) return new ToolFailure(withCustom(`${label} rejected the request (HTTP ${status})${said}.${more}${nothingChanged}`), { status, ...extra });
     return new ToolFailure(`${label} answered with an unexpected HTTP ${status}.${nothingChanged}`, { status });
   }
 

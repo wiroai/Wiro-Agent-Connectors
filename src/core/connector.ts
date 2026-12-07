@@ -149,6 +149,16 @@ export interface ConnectorDefinition {
   credentialLabels?: Record<string, string>;
   /** Headers added to every API request (not to media downloads). */
   authHeaders?(credentials: Readonly<Record<string, string>>): Record<string, string>;
+  /**
+   * Only when the vendor's error replies say more than their message, such as
+   * the code and field of each error: reads that out of one error reply (its
+   * parsed JSON, or its text) as a sentence or two, which follow the vendor's
+   * message in the error (one line, at most MAX_ERROR_DETAILS code points).
+   * Nothing for a reply without them. Take only the vendor's own words about
+   * the request: no credential, and no value the request sent that the reply
+   * echoes. A broken one only leaves the details out.
+   */
+  errorDetails?(data: unknown): string | undefined;
   /** Cleans credential values before use; values are trimmed either way. */
   normalizeCredentials?(credentials: Record<string, string>): Record<string, string>;
   tools: ToolDefinition[];
@@ -398,6 +408,7 @@ export function defineConnector(def: ConnectorDefinition): ConnectorModule {
       credentialLabels: (inUse.length ? inUse : def.credentials.filter(has)).map(credentialLabel),
       ctx,
       authHeaders: () => def.authHeaders?.(frozenCredentials) ?? {},
+      ...(def.errorDetails ? { errorDetails: def.errorDetails } : {}),
       log,
       onWriteSent: () => {
         writeSent = true;

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `google-ads`: a refused request names each error Google gives, which its top message ("Request contains an invalid argument") leaves out: the field, message and code of each Google Ads API error (from the `GoogleAdsFailure`), e.g. `Error: mutate_operations[1].campaign_operation.create.contains_eu_political_advertising: The required field was not present (field_error: REQUIRED).`, and the field, description and reason of each field the Data Manager API names. Up to 10 are listed, with the number of the rest; the value that failed, which Google echoes, is left out. A `mutate` without `partial_failure` gave only the top message before, so an agent could not tell which field to fix.
+- `google-ads`: `mutate` says that every new campaign needs the advertiser's EU political advertising declaration, `containsEuPoliticalAdvertising` (`DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING`, or `CONTAINS_EU_POLITICAL_ADVERTISING`, which keeps the campaign from serving in the EU), without which Google Ads refuses the campaign, and that an account with an undeclared campaign (`campaign.missing_eu_political_advertising_declaration`) gets no other campaign changes until an update of that field alone declares it. The connector declares nothing itself.
+- Module authors: a connector definition can take `errorDetails`, which reads what a service's error reply says beyond its message (each error's code and field, say); the error gives it after the service's message.
+
 ## 0.3.1 (2026-12-07)
 
 - `youtube`: the note `upload_video` returns, and the warning `update_video` gives when a video stays private, no longer say an unaudited Google Cloud project keeps uploads private: YouTube lifted that rule on 2 November 2026. They now point to YouTube Studio for why YouTube kept a video private, such as the channel's own settings. The README's setup and limits say the same, and that the audit is for a larger daily quota.

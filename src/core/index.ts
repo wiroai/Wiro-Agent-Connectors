@@ -11,7 +11,7 @@ export { ATTACHMENT_URI } from './files.js';
 export type { FileInfo, FileOut } from './files.js';
 export { OutcomeUnknown, ToolFailure } from './errors.js';
 export type { FailureDetails } from './errors.js';
-export { MAX_API_RESPONSE_BYTES, readCapped, retryAfterSeconds, vendorCode, vendorMessage } from './http.js';
+export { MAX_API_RESPONSE_BYTES, MAX_ERROR_DETAILS, readCapped, retryAfterSeconds, vendorCode, vendorMessage } from './http.js';
 export { appStoreConnectToken, GOOGLE_TOKEN_URL, googleServiceAccountToken, signJwt } from './jwt.js';
 export type { AppStoreConnectKey, GoogleServiceAccountOptions, JwtAlgorithm, SignJwtOptions } from './jwt.js';
 export type { ApiRequest, ApiResponse, HttpMethod, MediaOptions, MediaResult, QueryValue } from './http.js';
