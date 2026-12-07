@@ -13,6 +13,7 @@
   - `api_request` refuses POST requests to `/v2/post/publish/`, however the path is spelled, so posts always go through the posting tools and their checks.
 - `tiktok`: a FILE_UPLOAD also sends to `open-upload-sg.tiktokapis.com`, the upload host TikTok gives some accounts. It was refused before, so their uploads failed with nothing posted.
 - `tiktok`: when TikTok refuses `get_profile` fields the connection's permissions do not cover (`username`, `bio_description`, `profile_deep_link` and `is_verified` need `user.info.profile`; the follower, following, likes and video counts `user.info.stats`), the error names those fields and their permission and says to leave them out. It gave only TikTok's 401 or 400 before.
+- `youtube`: the note `upload_video` returns, and the warning `update_video` gives when a video stays private, no longer say an unaudited Google Cloud project keeps uploads private: YouTube lifted that rule on 2 November 2026. They now point to YouTube Studio for why YouTube kept a video private, such as the channel's own settings. The README's setup and limits say the same, and that the audit is for a larger daily quota.
 
 ## 0.2.7 (2026-12-07)
 
