@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (2026-12-07)
 
 - `google-ads`: a refused request names each error Google gives, which its top message ("Request contains an invalid argument") leaves out: the field, message and code of each Google Ads API error (from the `GoogleAdsFailure`), e.g. `Error: mutate_operations[1].campaign_operation.create.contains_eu_political_advertising: The required field was not present (field_error: REQUIRED).`, and the field, description and reason of each field the Data Manager API names. Up to 10 are listed, with the number of the rest; the value that failed, which Google echoes, is left out. A `mutate` without `partial_failure` gave only the top message before, so an agent could not tell which field to fix.
 - `google-ads`: `mutate` says that every new campaign needs the advertiser's EU political advertising declaration, `containsEuPoliticalAdvertising` (`DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING`, or `CONTAINS_EU_POLITICAL_ADVERTISING`, which keeps the campaign from serving in the EU), without which Google Ads refuses the campaign, and that an account with an undeclared campaign (`campaign.missing_eu_political_advertising_declaration`) gets no other campaign changes until an update of that field alone declares it. The connector declares nothing itself.
