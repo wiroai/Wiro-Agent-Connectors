@@ -3,11 +3,11 @@
 //
 // Credential: `access_token`, an OAuth 2.0 access token of the Google account
 // (or Brand Account) of the channel, with the scopes
-// https://www.googleapis.com/auth/youtube and
-// https://www.googleapis.com/auth/yt-analytics.readonly. Comments and
-// captions need https://www.googleapis.com/auth/youtube.force-ssl, and
-// revenue metrics yt-analytics-monetary.readonly, which these are not. The
-// host refreshes the token; the module sends it to
+// https://www.googleapis.com/auth/youtube,
+// https://www.googleapis.com/auth/youtube.force-ssl (caption tracks and
+// comments) and https://www.googleapis.com/auth/yt-analytics.readonly.
+// Revenue metrics need yt-analytics-monetary.readonly, which these are not.
+// The host refreshes the token; the module sends it to
 // https://www.googleapis.com/youtube/v3/,
 // https://www.googleapis.com/upload/youtube/v3/ and
 // https://youtubeanalytics.googleapis.com/v2/ only.
@@ -18,6 +18,8 @@
 // Uploads take the video from a public https URL and send it through
 // YouTube's resumable upload in parts, each read by byte range just before it
 // is sent, across calls when one call cannot send them all (upload.ts).
+// Caption tracks come from a caption file's URL, one track a call
+// (captions.ts).
 
 import {
   allowedAccounts,
@@ -33,6 +35,7 @@ import {
   type ToolDefinition,
   type ToolHelpers,
 } from '../../core/index.js';
+import { MAX_CAPTION_BYTES, relatedBody, sniffCaption } from './captions.js';
 import { ownChannel, requireOwnChannel, resolveChannel } from './channel.js';
 import { compact, count, cursorNumber, googleApi, utcTime } from './google.js';
 import { durationSeconds, sniffImage, sniffVideo } from './media.js';
@@ -110,6 +113,25 @@ const STATUS_FIELDS: Record<string, Schema> = {
   public_stats_viewable: { type: 'boolean', description: 'Whether the like count and other statistics are public.' },
   license: { type: 'string', enum: ['youtube', 'creativeCommon'], description: 'The license: youtube (standard) or creativeCommon.' },
 };
+const LOCALIZATION_ITEM: Schema = {
+  type: 'object',
+  properties: {
+    language: { ...LANGUAGE, description: 'The language, such as "tr", "pt-BR" or "zh-Hans".' },
+    title: { type: 'string', minLength: 1, maxLength: 100, description: 'The title in that language: up to 100 characters, no < or >.' },
+    description: { type: 'string', maxLength: 5000, description: 'The description in that language: up to 5,000 bytes, no < or >.' },
+  },
+  required: ['language', 'title'],
+  additionalProperties: false,
+};
+const CAPTIONS_REFUSED =
+  'YouTube refused: caption tracks need the youtube.force-ssl scope (connect YouTube again to grant it) and a video of the '
+  + 'connected channel';
+
+interface Localization {
+  language: string;
+  title: string;
+  description?: string;
+}
 
 interface MetadataArgs {
   title?: string;
@@ -125,6 +147,7 @@ interface MetadataArgs {
   embeddable?: boolean;
   public_stats_viewable?: boolean;
   license?: string;
+  localizations?: Localization[];
 }
 
 function text(value: unknown, max: number): string | undefined {
@@ -184,8 +207,26 @@ function trimVideo(video: any): Record<string, unknown> {
     contains_synthetic_media: status.containsSyntheticMedia,
     definition: details.definition,
     caption: details.caption === 'true' ? true : details.caption === 'false' ? false : undefined,
+    localized_languages: video?.localizations && typeof video.localizations === 'object' && Object.keys(video.localizations).length
+      ? Object.keys(video.localizations)
+      : undefined,
     thumbnail: thumbnailOf(snippet),
     studio_url: typeof video?.id === 'string' ? `https://studio.youtube.com/video/${video.id}/edit` : undefined,
+  });
+}
+
+function trimCaption(track: any): Record<string, unknown> {
+  const snippet = track?.snippet ?? {};
+  return compact({
+    id: track?.id,
+    language: snippet.language,
+    name: text(snippet.name, 150),
+    track_kind: snippet.trackKind,
+    is_draft: snippet.isDraft,
+    status: snippet.status,
+    failure_reason: snippet.failureReason,
+    audio_track_type: snippet.audioTrackType && snippet.audioTrackType !== 'unknown' ? snippet.audioTrackType : undefined,
+    last_updated: snippet.lastUpdated,
   });
 }
 
@@ -244,6 +285,54 @@ function checkMetadata(args: MetadataArgs): void {
   }
 }
 
+/**
+ * Refuses what YouTube would refuse in translated titles and descriptions,
+ * before anything is sent: a missing default language (YouTube needs one with
+ * translations), a language given twice or the default one, and the limits of
+ * a title and a description.
+ */
+function checkLocalizations(items: Localization[], defaultLanguage: string | undefined): void {
+  if (!defaultLanguage) {
+    throw new ToolFailure('localizations need default_language, the language of the title and description: YouTube refuses translations without it. Nothing was changed.');
+  }
+  const seen = new Set<string>();
+  for (const [index, item] of items.entries()) {
+    const where = `localizations[${index}] (${item.language})`;
+    const key = item.language.toLowerCase();
+    if (seen.has(key)) throw new ToolFailure(`${where}: that language is given twice. Nothing was changed.`);
+    seen.add(key);
+    if (key === defaultLanguage.toLowerCase()) {
+      throw new ToolFailure(`${where} is the default language: title and description are already in it. Nothing was changed.`);
+    }
+    if (/[<>]/.test(item.title) || /[<>]/.test(item.description ?? '')) {
+      throw new ToolFailure(`${where}: the title and description may not contain < or >: YouTube refuses them. Nothing was changed.`);
+    }
+    if (item.description !== undefined && utf8Length(item.description) > 5000) {
+      throw new ToolFailure(`${where}: the description is ${formatNumber(utf8Length(item.description))} bytes; YouTube allows 5,000. Nothing was changed.`);
+    }
+  }
+}
+
+/**
+ * YouTube's localizations object: the video's current ones (none for a new
+ * video) with the given languages set. A language already there (in any
+ * letter case) keeps its code as YouTube has it, and its description unless a
+ * new one is given.
+ */
+function localizationMap(current: unknown, items: Localization[]): Record<string, Record<string, unknown>> {
+  const map: Record<string, Record<string, unknown>> = {};
+  if (current && typeof current === 'object' && !Array.isArray(current)) {
+    for (const [language, value] of Object.entries(current as Record<string, unknown>)) {
+      if (value && typeof value === 'object') map[language] = value as Record<string, unknown>;
+    }
+  }
+  for (const item of items) {
+    const key = Object.keys(map).find((language) => language.toLowerCase() === item.language.toLowerCase()) ?? item.language;
+    map[key] = compact({ title: item.title, description: item.description ?? map[key]?.['description'] });
+  }
+  return map;
+}
+
 /** A future publish time in UTC, or a refusal. */
 function futureTime(value: string): string {
   const time = utcTime(value, 'publish_at');
@@ -259,10 +348,10 @@ async function readVideo(h: ToolHelpers, videoId: string, parts: string): Promis
 }
 
 /** Video details for up to 50 ids, by id. */
-async function videoDetails(h: ToolHelpers, ids: string[]): Promise<Map<string, any>> {
+async function videoDetails(h: ToolHelpers, ids: string[], parts = VIDEO_PARTS): Promise<Map<string, any>> {
   const byId = new Map<string, any>();
   if (!ids.length) return byId;
-  const { data } = await googleApi(h, { path: '/youtube/v3/videos', query: { part: VIDEO_PARTS, id: ids.join(',') } });
+  const { data } = await googleApi(h, { path: '/youtube/v3/videos', query: { part: parts, id: ids.join(',') } });
   for (const video of Array.isArray(data?.items) ? data.items : []) if (typeof video?.id === 'string') byId.set(video.id, video);
   return byId;
 }
@@ -506,8 +595,9 @@ const connector = defineConnector({
       title: 'Get YouTube videos',
       description:
         'Reads up to 50 videos by id: title, description, tags, category, languages, channel, visibility and scheduled time, upload and '
-        + 'processing state, license, embedding, audience setting, synthetic-media label, duration, definition, captions, views, '
-        + 'likes, comments and thumbnail. Ids YouTube does not know (or that are private to another account) are listed in not_found.',
+        + 'processing state, license, embedding, audience setting, synthetic-media label, duration, definition, captions, the languages '
+        + 'of its translated titles and descriptions, views, likes, comments and thumbnail. Ids YouTube does not know (or that are private '
+        + 'to another account) are listed in not_found.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -522,7 +612,7 @@ const connector = defineConnector({
         const skip = cursorNumber(state, 'o', 0, 0, MAX_OFFSET);
         // The sign-in sees its channel's private videos: with a choice in place, that channel must be chosen.
         await requireOwnChannel(h);
-        const details = await videoDetails(h, args.video_ids);
+        const details = await videoDetails(h, args.video_ids, `${VIDEO_PARTS},localizations`);
         const found = args.video_ids.filter((id) => details.has(id));
         const missing = args.video_ids.filter((id) => !details.has(id));
         return h.page({
@@ -596,7 +686,8 @@ const connector = defineConnector({
       title: 'Upload a video to YouTube',
       description:
         'Uploads a video (regular or Short) from a public https URL to the connected channel, with its title, description, tags, '
-        + 'category, languages, visibility or scheduled release, audience setting and synthetic-media label. A vertical or square '
+        + 'category, languages, title and description in other languages, visibility or scheduled release, audience setting and '
+        + 'synthetic-media label. A vertical or square '
         + 'video of 3 minutes or less becomes a Short. It goes through YouTube\'s resumable upload in parts, each read from the URL by '
         + 'byte range just before it is sent, for about 35 seconds a call: while done is false, call again with the same arguments and '
         + 'cursor set to nextCursor, until done is true and the video id and link come back. A host that does not pass byte ranges on '
@@ -613,6 +704,15 @@ const connector = defineConnector({
           embeddable: { ...(STATUS_FIELDS['embeddable'] as Schema), default: true },
           public_stats_viewable: { ...(STATUS_FIELDS['public_stats_viewable'] as Schema), default: true },
           license: { ...(STATUS_FIELDS['license'] as Schema), default: 'youtube' },
+          localizations: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            items: LOCALIZATION_ITEM,
+            description:
+              'The title and description in other languages, which YouTube shows viewers who use those languages: each language once. '
+              + 'Needs default_language, the language of title and description, which is not listed here.',
+          },
           notify_subscribers: { type: 'boolean', default: true, description: 'Tell subscribers about the new video (default true).' },
           part_mb: {
             type: 'integer',
@@ -644,6 +744,7 @@ const connector = defineConnector({
           return exclusive(state, () => goOn(h, state, args.video_url, started));
         }
         checkMetadata(args);
+        if (args.localizations) checkLocalizations(args.localizations, args.default_language);
         let publishAt: string | undefined;
         if (args.publish_at !== undefined) {
           if (args.privacy_status !== 'private') throw new ToolFailure('publish_at needs privacy_status private: YouTube makes the video public at that time. Nothing was changed.');
@@ -682,12 +783,17 @@ const connector = defineConnector({
           containsSyntheticMedia: args.contains_synthetic_media,
         });
         // Opening the upload makes nothing yet: YouTube makes the video only once its last byte is in.
+        const localizations = args.localizations ? localizationMap(undefined, args.localizations) : undefined;
         const session = await googleApi(h, {
           method: 'POST',
           path: '/upload/youtube/v3/videos',
-          query: { uploadType: 'resumable', part: 'snippet,status', notifySubscribers: args.notify_subscribers },
+          query: {
+            uploadType: 'resumable',
+            part: localizations ? 'snippet,status,localizations' : 'snippet,status',
+            notifySubscribers: args.notify_subscribers,
+          },
           headers: { 'x-upload-content-type': type, 'x-upload-content-length': String(first.total) },
-          json: { snippet, status },
+          json: { snippet, status, ...(localizations ? { localizations } : {}) },
           errors: { 400: 'YouTube did not accept the video details', 403: 'YouTube refused the upload' },
         });
         const address = uploadAddress(session.headers.get('location'));
@@ -711,27 +817,43 @@ const connector = defineConnector({
       check: 'get_videos',
       title: 'Update a YouTube video',
       description:
-        "Changes a video's title, description, tags, category, languages, visibility or scheduled release, audience setting, "
-        + 'synthetic-media label, embedding, public statistics or license: only the fields given change (the others are read and sent '
-        + 'back as they are, since YouTube resets what an update leaves out). privacy_status public publishes a private or unlisted '
-        + 'video; private with publish_at schedules it. Returns the video as saved.',
+        "Changes a video's title, description, tags, category, languages, titles and descriptions in other languages, visibility or "
+        + 'scheduled release, audience setting, synthetic-media label, embedding, public statistics or license: only the fields given '
+        + 'change (the others are read and sent back as they are, since YouTube resets what an update leaves out). privacy_status public '
+        + 'publishes a private or unlisted video; private with publish_at schedules it. Returns the video as saved.',
       inputSchema: {
         type: 'object',
-        properties: { video_id: VIDEO_ID, ...METADATA_FIELDS, ...STATUS_FIELDS },
+        properties: {
+          video_id: VIDEO_ID,
+          ...METADATA_FIELDS,
+          ...STATUS_FIELDS,
+          localizations: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            items: LOCALIZATION_ITEM,
+            description:
+              'Titles and descriptions in other languages to set, each language once. A language the video already has is replaced (its '
+              + 'description stays unless a new one is given); the other languages stay. Needs a default language: default_language, or the one the video has.',
+          },
+        },
         required: ['video_id'],
         additionalProperties: false,
       },
       async run(args: MetadataArgs & { video_id: string }, h) {
         const snippetKeys = ['title', 'description', 'tags', 'category_id', 'default_language', 'default_audio_language'] as const;
         const statusKeys = ['privacy_status', 'publish_at', 'made_for_kids', 'contains_synthetic_media', 'embeddable', 'public_stats_viewable', 'license'] as const;
-        const changesSnippet = snippetKeys.some((key) => args[key] !== undefined);
+        const changesLocalizations = args.localizations !== undefined;
+        // Translations go with the snippet, whose default language YouTube needs alongside them.
+        const changesSnippet = changesLocalizations || snippetKeys.some((key) => args[key] !== undefined);
         const changesStatus = statusKeys.some((key) => args[key] !== undefined);
         if (!changesSnippet && !changesStatus) throw new ToolFailure('Nothing to change: give at least one field besides video_id. Nothing was changed.');
         checkMetadata(args);
         const publishAt = args.publish_at !== undefined ? futureTime(args.publish_at) : undefined;
 
-        const current = await readVideo(h, args.video_id, 'snippet,status');
+        const current = await readVideo(h, args.video_id, changesLocalizations ? 'snippet,status,localizations' : 'snippet,status');
         requireAccounts(h.ctx.accounts, 'channels', String(current?.snippet?.channelId ?? ''), 'channel');
+        if (args.localizations) checkLocalizations(args.localizations, args.default_language ?? current?.snippet?.defaultLanguage);
         const body: Record<string, unknown> = { id: args.video_id };
         const parts: string[] = [];
         if (changesSnippet) {
@@ -762,6 +884,11 @@ const connector = defineConnector({
             containsSyntheticMedia: args.contains_synthetic_media ?? now.containsSyntheticMedia,
           });
           parts.push('status');
+        }
+        if (args.localizations) {
+          // YouTube replaces the whole set: the video's other languages are sent back with the new ones.
+          body['localizations'] = localizationMap(current.localizations, args.localizations);
+          parts.push('localizations');
         }
         const { data } = await googleApi(h, {
           method: 'PUT',
@@ -816,6 +943,109 @@ const connector = defineConnector({
         const sizes = data?.items?.[0] ?? {};
         const thumbnails = compact(Object.fromEntries(['default', 'medium', 'high', 'standard', 'maxres'].map((size) => [size, sizes?.[size]?.url])));
         return { video_id: args.video_id, thumbnails };
+      },
+    },
+    {
+      name: 'list_captions',
+      kind: 'read',
+      title: 'List the caption tracks of a YouTube video',
+      description:
+        "Lists the caption tracks of one of the connected channel's videos: id, language, name, kind (standard, ASR for automatic "
+        + 'captions, forced), draft, status (serving, syncing or failed, with the reason) and last change. Each call costs 50 units of '
+        + 'the daily YouTube quota. Needs the youtube.force-ssl scope.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          video_id: VIDEO_ID,
+          cursor: { type: 'string', description: 'nextCursor from the previous result (with the same video_id).' },
+        },
+        required: ['video_id'],
+        additionalProperties: false,
+      },
+      async run(args: { video_id: string; cursor?: string }, h) {
+        const state = h.cursor(args.cursor);
+        const skip = cursorNumber(state, 'o', 0, 0, MAX_OFFSET);
+        // The sign-in sees its channel's private videos and their tracks: with a choice in place, that channel must be chosen.
+        await requireOwnChannel(h);
+        const { data } = await googleApi(h, {
+          path: '/youtube/v3/captions',
+          query: { part: 'snippet', videoId: args.video_id },
+          errors: { 403: CAPTIONS_REFUSED, 404: `YouTube found no video ${args.video_id} on the connected channel` },
+        });
+        const tracks = (Array.isArray(data?.items) ? data.items : []).map(trimCaption);
+        return h.page({
+          key: 'captions',
+          items: tracks.slice(skip),
+          extra: { video_id: args.video_id },
+          resumeAt: (index) => h.makeCursor({ o: skip + index }),
+        });
+      },
+    },
+    {
+      name: 'upload_caption',
+      kind: 'create',
+      check: 'list_captions',
+      title: 'Add a caption track to a YouTube video',
+      description:
+        "Adds one caption track to one of the connected channel's videos from a public https URL of a caption file: SubRip (.srt), "
+        + 'WebVTT (.vtt), SubViewer (.sbv), TTML or SCC, up to 20 MB, in one language with an optional track name. A video takes one '
+        + 'track per language and name. Each track costs 400 units of the daily YouTube quota (10,000 by default): captions in 11 '
+        + 'languages take 4,400. Needs the youtube.force-ssl scope. Add each track once: when the outcome is unclear, look for it with '
+        + 'list_captions first. To replace a track, delete it first (api_request DELETE /youtube/v3/captions with its id, 50 units).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          video_id: VIDEO_ID,
+          language: { ...LANGUAGE, description: 'The language of the captions, such as "en", "tr", "pt-BR" or "zh-Hans".' },
+          caption_url: {
+            type: 'string',
+            format: 'uri',
+            pattern: '^https://',
+            maxLength: 2000,
+            description: 'A public https URL of the caption file (.srt, .vtt, .sbv, TTML or SCC) as UTF-8 text with timings.',
+          },
+          name: {
+            type: 'string',
+            maxLength: 150,
+            description: 'The track name viewers see next to the language, up to 150 bytes. Leave out for none, the usual with one track a language.',
+          },
+          is_draft: { type: 'boolean', default: false, description: 'true keeps the track from viewers as a draft (default false: viewers see it).' },
+        },
+        required: ['video_id', 'language', 'caption_url'],
+        additionalProperties: false,
+      },
+      async run(args: { video_id: string; language: string; caption_url: string; name?: string; is_draft: boolean }, h) {
+        const name = args.name?.trim() ?? '';
+        if (utf8Length(name) > 150) throw new ToolFailure(`The track name is ${formatNumber(utf8Length(name))} bytes; YouTube allows 150. Nothing was changed.`);
+        await requireOwnChannel(h);
+        const { bytes } = await h.media(args.caption_url, {
+          what: 'caption file',
+          maxBytes: MAX_CAPTION_BYTES,
+          accept: 'text/*,application/x-subrip,application/ttml+xml,application/xml;q=0.9,*/*;q=0.8',
+        });
+        const format = sniffCaption(bytes);
+        if (!format) {
+          throw new ToolFailure(
+            'The caption URL did not return a caption file YouTube takes: SubRip (.srt), WebVTT (.vtt), SubViewer (.sbv), TTML or SCC, '
+            + 'as UTF-8 text with timings. Nothing was changed.',
+          );
+        }
+        const { body, contentType } = relatedBody({ snippet: { videoId: args.video_id, language: args.language, name, isDraft: args.is_draft } }, bytes);
+        const { data } = await googleApi(h, {
+          method: 'POST',
+          path: '/upload/youtube/v3/captions',
+          query: { uploadType: 'multipart', part: 'snippet' },
+          body,
+          contentType,
+          write: true,
+          errors: {
+            400: 'YouTube did not accept the caption track: check the language code, and that the file has timings',
+            403: CAPTIONS_REFUSED,
+            404: `YouTube found no video ${args.video_id} on the connected channel`,
+            409: `The video already has a caption track in ${args.language} with this name (list_captions shows it): give another name, or delete that track first`,
+          },
+        });
+        return compact({ ...trimCaption(data), video_id: args.video_id, format, bytes: bytes.length });
       },
     },
     {
@@ -1148,7 +1378,8 @@ const connector = defineConnector({
         'The YouTube Data API v3 on https://www.googleapis.com (paths start with /youtube/v3/, such as /youtube/v3/videos with id in '
         + 'query to delete a video, /youtube/v3/playlistItems with id to take a video out of a playlist, or /youtube/v3/channels with '
         + 'part=brandingSettings) and the YouTube Analytics API v2 on https://youtubeanalytics.googleapis.com (/v2/reports with '
-        + 'ids=channel==CHANNEL_ID). Comments and captions need a token with the youtube.force-ssl scope. With a channel choice in '
+        + 'ids=channel==CHANNEL_ID). Comments and captions need the youtube.force-ssl scope: a connection made before the sign-in asked '
+        + 'for it must be connected again. With a channel choice in '
         + 'place, the connected channel and any channel a request names must be chosen. Reference: https://developers.google.com/youtube/v3/docs.',
       originArgument: 'The API host: https://www.googleapis.com (default) or https://youtubeanalytics.googleapis.com.',
       methods: ['POST', 'PUT', 'DELETE'],

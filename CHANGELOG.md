@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `youtube`: caption tracks. `upload_caption` adds a track in one language, with an optional name, from a caption file's URL (SubRip, WebVTT, SubViewer, TTML or SCC, up to 20 MB): the track's details and the file go to YouTube together in one request, and a file that is not captions is refused before YouTube is asked. `list_captions` lists a video's tracks. A track costs 400 quota units, so captions in 11 languages take 4,400 of the default 10,000 a day. Caption tracks need the `youtube.force-ssl` scope, which the setup steps now add: a token from before gets HTTP 403 on them, and a new sign-in grants it. `upload_video` and `update_video` take `localizations`, the title and description in other languages, next to the video's default language; `update_video` sends back the languages it is not given, since YouTube replaces the whole set, and `get_videos` names the languages a video has.
+
 ## 0.2.6 (2026-12-06)
 
 - `devto`: the AI disclosure setting also takes `no_ai`. Under it, `create_draft_article` labels a new draft `no_ai` when the call gives no `ai_disclosure_level`, and keeps a level the call gives, so an article an AI wrote or edited is still labeled for it. `update_article` keeps an article's label unless the call gives one, and `api_request` writes articles as without a setting. `some_ai` and `fully_autonomous` work as before. The `ai_disclosure_level` descriptions now ask for the level whenever an AI wrote or edited any of the text.

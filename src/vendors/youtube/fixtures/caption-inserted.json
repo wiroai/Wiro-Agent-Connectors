@@ -1,0 +1,19 @@
+{
+  "kind": "youtube#caption",
+  "etag": "Vb4pQx2n9mWk7Rz3Lt8Yc1dHs0E",
+  "id": "AUieDaZexampleTrackEs000003",
+  "snippet": {
+    "videoId": "vid0000002b",
+    "lastUpdated": "2026-12-07T10:00:00.000Z",
+    "trackKind": "standard",
+    "language": "es",
+    "name": "",
+    "audioTrackType": "unknown",
+    "isCC": false,
+    "isLarge": false,
+    "isEasyReader": false,
+    "isDraft": false,
+    "isAutoSynced": false,
+    "status": "serving"
+  }
+}
