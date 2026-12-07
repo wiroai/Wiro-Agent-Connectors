@@ -18,9 +18,9 @@ Many services an AI agent should work with, such as a blog platform, a social ne
 
 ## See it run
 
-The `youtube` connector in [MCP Inspector](https://github.com/modelcontextprotocol/inspector), with its 16 tools and the description and fields of `upload_video`:
+The `youtube` connector in [MCP Inspector](https://github.com/modelcontextprotocol/inspector), with its tool list and the description and fields of `upload_video`:
 
-<img src="https://raw.githubusercontent.com/wiroai/Wiro-Agent-Connectors/main/.github/assets/screenshots/inspector-youtube-tools.png" alt="MCP Inspector connected to the youtube connector: the list of its 16 tools, and Upload a video to YouTube open with its description and its video_url, title and description fields" width="820">
+<img src="https://raw.githubusercontent.com/wiroai/Wiro-Agent-Connectors/main/.github/assets/screenshots/inspector-youtube-tools.png" alt="MCP Inspector connected to the youtube connector: the list of its tools, and Upload a video to YouTube open with its description and its video_url, title and description fields" width="820">
 
 The `calendarific` connector answering a real call, `list_upcoming_holidays` for the United States, with the Calendarific API's own data:
 
@@ -76,7 +76,7 @@ Each connector links to its own page: what it does, every credential step by ste
 | [`twitter`](./src/vendors/twitter/README.md) | [X](https://x.com): publish posts with images, GIFs, video or polls, replies, quotes and threads, delete posts, and read the account and its posts | OAuth access token | Available |
 | [`woocommerce`](./src/vendors/woocommerce/README.md) | [WooCommerce](https://woocommerce.com) on your own store: products and variations, prices, stock checked before it changes, orders, notes and refunds, coupons, customers, sales reports, categories and attributes, and the rest of the REST API v3 | Store URL and REST API key | Available |
 | [`wordpress`](./src/vendors/wordpress/README.md) | [WordPress](https://wordpress.org) on your own site: draft, schedule and publish posts and pages with categories, tags and a featured image, upload media from a URL with alt text, create categories and tags, set Rank Math SEO fields, and call the rest of the REST API | Site URL, user name and application password | Available |
-| [`youtube`](./src/vendors/youtube/README.md) | [YouTube](https://www.youtube.com) channels: upload videos and Shorts from a URL, publish or schedule them, edit their details and thumbnails, manage playlists, list and search videos, read Analytics reports, screen videos for ads, and call the rest of the YouTube APIs | Google OAuth access token | Available |
+| [`youtube`](./src/vendors/youtube/README.md) | [YouTube](https://www.youtube.com) channels: upload videos and Shorts from a URL, publish or schedule them, edit their details, translations and thumbnails, add caption tracks, manage playlists, list and search videos, read Analytics reports, screen videos for ads, and call the rest of the YouTube APIs | Google OAuth access token | Available |
 
 Missing a service? [Add your connector](#add-your-connector) or [ask for one](https://github.com/wiroai/Wiro-Agent-Connectors/issues/new?template=new_connector.yml).
 
@@ -136,7 +136,7 @@ DEVTO_APIKEY=your-key npx -y @wiro-ai/wiro-agent-connectors devto
 | `twitter` | `TWITTER_ACCESS_TOKEN`, optional `TWITTER_XUSERNAME` | An OAuth 2.0 user access token from your own X app, with `media.write` for media ([step by step](./src/vendors/twitter/README.md)). |
 | `woocommerce` | `WOOCOMMERCE_STOREURL`, `WOOCOMMERCE_CONSUMERKEY`, `WOOCOMMERCE_CONSUMERSECRET` | The store's WordPress address (with its subdirectory, if any), and a REST API key from WooCommerce → Settings → Advanced → REST API (Read, or Read/Write for changes). |
 | `wordpress` | `WORDPRESS_URL`, `WORDPRESS_USER`, `WORDPRESS_APPPASSWORD` | The site's address (with its subdirectory, if any), the connector user's login name, and an application password from Users → Profile → Application Passwords. |
-| `youtube` | `YOUTUBE_ACCESS_TOKEN` | An OAuth access token with the scopes `https://www.googleapis.com/auth/youtube` and `https://www.googleapis.com/auth/yt-analytics.readonly`, from your own Google Cloud OAuth client ([step by step](./src/vendors/youtube/README.md)). |
+| `youtube` | `YOUTUBE_ACCESS_TOKEN` | An OAuth access token with the scopes `https://www.googleapis.com/auth/youtube`, `https://www.googleapis.com/auth/youtube.force-ssl` and `https://www.googleapis.com/auth/yt-analytics.readonly`, from your own Google Cloud OAuth client ([step by step](./src/vendors/youtube/README.md)). |
 
 A connector without its variables (or, for one that accepts [alternatives](#required-credentials), without one complete set of them) still starts and lists its tools; each call then answers with the variables to set. A connector whose service signs in with OAuth reads a current access token from `<VENDOR>_ACCESS_TOKEN`: get one from your own OAuth app, as the CLI does not refresh it. To limit a connector whose tools act on one of several accounts (Pages, ad accounts, channels) to the ones you choose, set `CONNECTOR_ACCOUNTS`, keyed by the account keys its [Tools](#tools) section names.
 
@@ -1138,11 +1138,13 @@ Every tool carries honest MCP annotations, derived from what it does: a read too
 | `list_channels` | read | The account's channels with handle, subscribers, views, videos and uploads playlist. The `channels` picker. |
 | `get_channel` | read | A channel's details: description, country, statistics, keywords, audience setting, upload limits. |
 | `list_videos` | read | The channel's uploads, newest first, with visibility, schedule, duration, views, likes and comments. |
-| `get_videos` | read | Up to 50 videos in full: description, tags, category, languages, status, labels, statistics, thumbnail. |
+| `get_videos` | read | Up to 50 videos in full: description, tags, category, languages and the languages of their translations, status, labels, statistics, thumbnail. |
 | `search_videos` | read | Searches the channel's public videos by words, in an order and a time range (100 quota units a search). |
-| `upload_video` | create | Uploads a video or Short from a public https URL with its details, visibility or scheduled release, audience setting and synthetic-media label, through the resumable upload, in parts read by byte range. A large video takes several calls: pass `nextCursor` back as `cursor` until `done` is true. |
-| `update_video` | update | Changes a video's details or visibility (publish, unlist, schedule); the fields not given are kept. |
+| `upload_video` | create | Uploads a video or Short from a public https URL with its details, titles and descriptions in other languages, visibility or scheduled release, audience setting and synthetic-media label, through the resumable upload, in parts read by byte range. A large video takes several calls: pass `nextCursor` back as `cursor` until `done` is true. |
+| `update_video` | update | Changes a video's details, translations or visibility (publish, unlist, schedule); the fields and languages not given are kept. |
 | `set_thumbnail` | update | Sets a custom thumbnail from a JPEG or PNG URL (verified channels). |
+| `list_captions` | read | A video's caption tracks: language, name, kind (standard, automatic, forced), draft, status (50 quota units). |
+| `upload_caption` | create | Adds a caption track in one language from a caption file's URL (SubRip, WebVTT, SubViewer, TTML or SCC), with an optional name (400 quota units a track). |
 | `list_playlists` | read | The channel's playlists, private ones included for the connected channel. |
 | `list_playlist_items` | read | The videos of a playlist in order. |
 | `create_playlist` | create | Creates a playlist (private unless told otherwise). |

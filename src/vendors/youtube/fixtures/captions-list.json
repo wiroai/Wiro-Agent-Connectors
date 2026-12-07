@@ -1,0 +1,64 @@
+{
+  "kind": "youtube#captionListResponse",
+  "etag": "Xr5tEUVQmsOSu8rXqQ4ngQx5VUs",
+  "items": [
+    {
+      "kind": "youtube#caption",
+      "etag": "nk2Gh0nWdN5mR8Wq3ZpQyO0cP4k",
+      "id": "AUieDaZexampleTrackEn000001",
+      "snippet": {
+        "videoId": "vid0000002b",
+        "lastUpdated": "2026-11-21T10:00:00.123Z",
+        "trackKind": "standard",
+        "language": "en",
+        "name": "",
+        "audioTrackType": "unknown",
+        "isCC": false,
+        "isLarge": false,
+        "isEasyReader": false,
+        "isDraft": false,
+        "isAutoSynced": false,
+        "status": "serving"
+      }
+    },
+    {
+      "kind": "youtube#caption",
+      "etag": "c1sF5x8l0bqW9RjZ3vTq4H2mKpE",
+      "id": "AUieDaZexampleTrackTrAsr001",
+      "snippet": {
+        "videoId": "vid0000002b",
+        "lastUpdated": "2026-11-20T09:30:00.000Z",
+        "trackKind": "asr",
+        "language": "tr",
+        "name": "",
+        "audioTrackType": "primary",
+        "isCC": false,
+        "isLarge": false,
+        "isEasyReader": false,
+        "isDraft": false,
+        "isAutoSynced": false,
+        "status": "serving"
+      }
+    },
+    {
+      "kind": "youtube#caption",
+      "etag": "Lq0dWm3x7pYk2Rv8Nz5tB1cJ6hA",
+      "id": "AUieDaZexampleTrackDe000002",
+      "snippet": {
+        "videoId": "vid0000002b",
+        "lastUpdated": "2026-11-22T08:15:00.000Z",
+        "trackKind": "standard",
+        "language": "de",
+        "name": "Director's notes",
+        "audioTrackType": "unknown",
+        "isCC": false,
+        "isLarge": false,
+        "isEasyReader": false,
+        "isDraft": true,
+        "isAutoSynced": false,
+        "status": "failed",
+        "failureReason": "processingFailed"
+      }
+    }
+  ]
+}

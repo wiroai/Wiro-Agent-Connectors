@@ -109,6 +109,16 @@
         "likeCount": "0",
         "favoriteCount": "0",
         "commentCount": "0"
+      },
+      "localizations": {
+        "en": {
+          "title": "Winter teaser",
+          "description": "The winter teaser, in English."
+        },
+        "de": {
+          "title": "Winter-Teaser",
+          "description": "Der Winter-Teaser."
+        }
       }
     },
     {

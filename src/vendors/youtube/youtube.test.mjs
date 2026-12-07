@@ -17,6 +17,8 @@ const fx = (name) => fixture(import.meta.url, name);
 // The first bytes of an MP4 file and of a JPEG image: all the module reads to tell them apart.
 const MP4 = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00, 1, 2, 3, 4]);
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+const SRT = '1\r\n00:00:00,000 --> 00:00:02,500\r\n¡Hola! Esto es Wiro.\r\n\r\n2\r\n00:00:02,500 --> 00:00:05,000\r\nUn modelo nuevo.\r\n';
+const SRT_BYTES = new TextEncoder().encode(SRT);
 
 function setup(handler, accounts = LOCKED) {
   const { module } = loadModuleFor(import.meta.url);
@@ -44,6 +46,8 @@ function youtube(overrides = {}) {
     [`POST ${API}/upload/youtube/v3/videos`]: () => new Response(null, { status: 200, headers: { location: UPLOAD_URL } }),
     [`PUT ${API}/upload/youtube/v3/videos`]: () => jsonResponse(201, fx('video-uploaded.json')),
     [`POST ${API}/upload/youtube/v3/thumbnails/set`]: () => jsonResponse(200, fx('thumbnails.json')),
+    [`GET ${API}/youtube/v3/captions`]: () => jsonResponse(200, fx('captions-list.json')),
+    [`POST ${API}/upload/youtube/v3/captions`]: () => jsonResponse(200, fx('caption-inserted.json')),
     [`GET ${API}/youtube/v3/playlists`]: () => jsonResponse(200, fx('playlists.json')),
     [`POST ${API}/youtube/v3/playlists`]: () => jsonResponse(200, fx('playlist-created.json')),
     [`POST ${API}/youtube/v3/playlistItems`]: () => jsonResponse(200, fx('playlist-item-created.json')),
@@ -51,6 +55,7 @@ function youtube(overrides = {}) {
     'GET https://media.example.com/launch.mp4': () => bytesResponse(200, MP4, { 'content-type': 'application/octet-stream' }),
     'GET https://media.example.com/page.html': () => bytesResponse(200, new TextEncoder().encode('<html>not a video</html>'), { 'content-type': 'video/mp4' }),
     'GET https://media.example.com/thumb.jpg': () => bytesResponse(200, JPEG, { 'content-type': 'image/jpeg' }),
+    'GET https://media.example.com/es.srt': () => bytesResponse(200, SRT_BYTES, { 'content-type': 'application/octet-stream' }),
     ...overrides,
   };
   return (request) => {
@@ -165,6 +170,8 @@ test('get_videos gives the full details and names the ids it could not find', as
   assert.equal(video.caption, false);
   assert.equal(video.channel_id, CH);
   assert.equal(video.studio_url, `https://studio.youtube.com/video/${V2}/edit`);
+  assert.equal(fetch.calls[1].query.part, 'snippet,statistics,contentDetails,status,localizations');
+  assert.deepEqual(video.localized_languages, ['en', 'de']);
 });
 
 test('search_videos searches the chosen channel', async () => {
@@ -761,6 +768,200 @@ test('set_thumbnail uploads a JPEG; a 403 explains the verified-channel rule', a
   assert.match(refused.payload.error, /custom thumbnails need a verified channel .*\(HTTP 403\)/);
 });
 
+test('upload_video sends titles and descriptions in other languages with the video details', async () => {
+  const { module, fetch, ctx } = setup(youtube());
+  const { payload, isError } = await callTool(module, 'upload_video', {
+    video_url: 'https://media.example.com/launch.mp4',
+    title: 'Launch film',
+    privacy_status: 'public',
+    contains_synthetic_media: true,
+    default_language: 'en',
+    localizations: [
+      { language: 'tr', title: 'Tanıtım filmi', description: 'Yeni modelimiz 60 saniyede.' },
+      { language: 'zh-Hans', title: '发布影片' },
+    ],
+  }, ctx);
+  assert.equal(isError, false, payload.error);
+  const start = fetch.calls.find((call) => call.method === 'POST');
+  assert.equal(start.url, `${API}/upload/youtube/v3/videos?uploadType=resumable&part=snippet%2Cstatus%2Clocalizations&notifySubscribers=true`);
+  assert.equal(start.json.snippet.defaultLanguage, 'en');
+  assert.deepEqual(start.json.localizations, {
+    tr: { title: 'Tanıtım filmi', description: 'Yeni modelimiz 60 saniyede.' },
+    'zh-Hans': { title: '发布影片' },
+  });
+  assert.equal(payload.done, true);
+});
+
+test('translations are refused before anything is sent: no default language, a language twice, the default one, < or >', async () => {
+  const { module, fetch, ctx } = setup(youtube(), null);
+  const base = { video_url: 'https://media.example.com/launch.mp4', title: 'Launch film', privacy_status: 'public', contains_synthetic_media: false };
+  for (const [args, error] of [
+    [{ localizations: [{ language: 'tr', title: 'Film' }] }, /localizations need default_language, the language of the title and description/],
+    [{ default_language: 'en', localizations: [{ language: 'tr', title: 'Film' }, { language: 'TR', title: 'Film 2' }] }, /localizations\[1\] \(TR\): that language is given twice/],
+    [{ default_language: 'en', localizations: [{ language: 'EN', title: 'Film' }] }, /localizations\[0\] \(EN\) is the default language/],
+    [{ default_language: 'en', localizations: [{ language: 'tr', title: 'Film', description: 'a <b>' }] }, /localizations\[0\] \(tr\): the title and description may not contain < or >/],
+  ]) {
+    const { payload } = await callTool(module, 'upload_video', { ...base, ...args }, ctx);
+    assert.match(payload.error, error);
+    assert.match(payload.error, /Nothing was changed\.$/);
+  }
+  assert.equal(fetch.calls.length, 0, 'nothing was read or sent');
+});
+
+test('update_video sets translations and sends the video\'s other languages back, since YouTube replaces the whole set', async () => {
+  const { module, fetch, ctx } = setup(youtube());
+  const { payload, isError } = await callTool(module, 'update_video', {
+    video_id: V2,
+    localizations: [{ language: 'EN', title: 'Winter teaser (final)' }, { language: 'es', title: 'Avance de invierno', description: 'El avance.' }],
+  }, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.deepEqual(pathsOf(fetch), ['GET /youtube/v3/videos', 'PUT /youtube/v3/videos']);
+  assert.equal(fetch.calls[0].query.part, 'snippet,status,localizations');
+  assert.equal(fetch.calls[1].query.part, 'snippet,localizations', 'the snippet goes along, with the default language YouTube needs');
+  assert.deepEqual(fetch.calls[1].json, {
+    id: V2,
+    snippet: { title: 'Winter teaser', categoryId: '28', description: 'About Winter teaser.', tags: ['demo', 'how to'], defaultLanguage: 'tr', defaultAudioLanguage: 'tr' },
+    localizations: {
+      en: { title: 'Winter teaser (final)', description: 'The winter teaser, in English.' },
+      de: { title: 'Winter-Teaser', description: 'Der Winter-Teaser.' },
+      es: { title: 'Avance de invierno', description: 'El avance.' },
+    },
+  });
+
+  const inDefault = await callTool(module, 'update_video', { video_id: V2, localizations: [{ language: 'tr', title: 'Kış fragmanı' }] }, ctx);
+  assert.match(inDefault.payload.error, /localizations\[0\] \(tr\) is the default language/);
+  assert.equal(fetch.calls.filter((call) => call.method === 'PUT').length, 1, 'nothing more was sent');
+});
+
+test('update_video takes translations for a video without a default language only with default_language', async () => {
+  const bare = fx('videos.json').items[1];
+  const video = { ...bare, snippet: { ...bare.snippet, defaultLanguage: undefined }, localizations: undefined };
+  const { module, fetch, ctx } = setup(youtube({ [`GET ${API}/youtube/v3/videos`]: () => jsonResponse(200, { items: [video] }) }));
+  const refused = await callTool(module, 'update_video', { video_id: V2, localizations: [{ language: 'es', title: 'Avance' }] }, ctx);
+  assert.match(refused.payload.error, /localizations need default_language/);
+  assert.deepEqual(pathsOf(fetch), ['GET /youtube/v3/videos'], 'only read');
+
+  const { payload, isError } = await callTool(module, 'update_video', { video_id: V2, default_language: 'en', localizations: [{ language: 'es', title: 'Avance' }] }, ctx);
+  assert.equal(isError, false, payload.error);
+  const put = fetch.calls.find((call) => call.method === 'PUT');
+  assert.equal(put.json.snippet.defaultLanguage, 'en');
+  assert.deepEqual(put.json.localizations, { es: { title: 'Avance' } });
+});
+
+test('list_captions lists a video\'s caption tracks, with the connected channel checked against the choice first', async () => {
+  const { module, fetch, ctx } = setup(youtube());
+  const { payload, isError } = await callTool(module, 'list_captions', { video_id: V2 }, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.deepEqual(pathsOf(fetch), ['GET /youtube/v3/channels', 'GET /youtube/v3/captions']);
+  assert.deepEqual(fetch.calls[1].query, { part: 'snippet', videoId: V2 });
+  assert.equal(payload.video_id, V2);
+  assert.deepEqual(payload.captions, [
+    { id: 'AUieDaZexampleTrackEn000001', language: 'en', track_kind: 'standard', is_draft: false, status: 'serving', last_updated: '2026-11-21T10:00:00.123Z' },
+    { id: 'AUieDaZexampleTrackTrAsr001', language: 'tr', track_kind: 'asr', is_draft: false, status: 'serving', audio_track_type: 'primary', last_updated: '2026-11-20T09:30:00.000Z' },
+    {
+      id: 'AUieDaZexampleTrackDe000002',
+      language: 'de',
+      name: "Director's notes",
+      track_kind: 'standard',
+      is_draft: true,
+      status: 'failed',
+      failure_reason: 'processingFailed',
+      last_updated: '2026-11-22T08:15:00.000Z',
+    },
+  ]);
+
+  const unscoped = setup(youtube({
+    [`GET ${API}/youtube/v3/captions`]: () => jsonResponse(403, { error: { code: 403, message: 'Request had insufficient authentication scopes.' } }),
+  }));
+  const refused = await callTool(unscoped.module, 'list_captions', { video_id: V2 }, unscoped.ctx);
+  assert.match(refused.payload.error, /caption tracks need the youtube\.force-ssl scope \(connect YouTube again to grant it\) and a video of the connected channel \(HTTP 403\)/);
+});
+
+test('upload_caption sends the track details and the caption file together in one multipart request', async () => {
+  const { module, fetch, ctx } = setup(youtube());
+  const { payload, isError } = await callTool(module, 'upload_caption', { video_id: V2, language: 'es', caption_url: 'https://media.example.com/es.srt' }, ctx);
+  assert.equal(isError, false, payload.error);
+  assert.deepEqual(pathsOf(fetch), ['GET /youtube/v3/channels', 'GET /es.srt', 'POST /upload/youtube/v3/captions']);
+  assert.equal(fetch.calls[1].headers.authorization, undefined, 'no token goes with the download');
+  const insert = fetch.calls[2];
+  assert.equal(insert.url, `${API}/upload/youtube/v3/captions?uploadType=multipart&part=snippet`);
+  assert.equal(insert.headers.authorization, `Bearer ${TOKEN}`);
+  const boundary = /^multipart\/related; boundary=(part_[0-9a-f]{24})$/.exec(insert.headers['content-type'])?.[1];
+  assert.ok(boundary, insert.headers['content-type']);
+  assert.equal(
+    new TextDecoder().decode(insert.body),
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`
+      + `${JSON.stringify({ snippet: { videoId: V2, language: 'es', name: '', isDraft: false } })}\r\n`
+      + `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n${SRT}\r\n--${boundary}--\r\n`,
+  );
+  assert.deepEqual(payload, {
+    id: 'AUieDaZexampleTrackEs000003',
+    language: 'es',
+    track_kind: 'standard',
+    is_draft: false,
+    status: 'serving',
+    last_updated: '2026-12-07T10:00:00.000Z',
+    video_id: V2,
+    format: 'srt',
+    bytes: SRT_BYTES.length,
+  });
+
+  await callTool(module, 'upload_caption', { video_id: V2, language: 'pt-BR', caption_url: 'https://media.example.com/es.srt', name: '  Narration ', is_draft: true }, ctx);
+  const named = fetch.calls.at(-1);
+  assert.match(new TextDecoder().decode(named.body), /\{"snippet":\{"videoId":"vid0000002b","language":"pt-BR","name":"Narration","isDraft":true\}\}/);
+});
+
+test('upload_caption tells the caption formats apart by their first lines, and refuses anything else before YouTube is asked', async () => {
+  const files = {
+    'en.vtt': ['WEBVTT\n\n00:00.000 --> 00:02.500\nHello.\n', 'vtt'],
+    'tr.sbv': ['0:00:00.000,0:00:02.500\nMerhaba.\n', 'sbv'],
+    'de.ttml': ['<?xml version="1.0" encoding="UTF-8"?>\n<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="de"><body><div><p begin="00:00:00.000" end="00:00:02.500">Hallo.</p></div></body></tt>', 'ttml'],
+    'fr.scc': ['Scenarist_SCC V1.0\n\n00:00:00:00\t9420 9420\n', 'scc'],
+    'pt.srt': ['\uFEFF1\n00:00:00,000 --> 00:00:02,500\nOlá.\n', 'srt'],
+    'notes.txt': ['Hello there, no timings here.\n', undefined],
+    'page.html': ['<html><body>Not captions</body></html>', undefined],
+  };
+  const routes = Object.fromEntries(Object.entries(files).map(([name, [content]]) => [
+    `GET https://media.example.com/${name}`,
+    () => bytesResponse(200, new TextEncoder().encode(content), { 'content-type': 'text/plain' }),
+  ]));
+  const { module, fetch, ctx } = setup(youtube(routes), null);
+  for (const [name, [, format]] of Object.entries(files)) {
+    const { payload } = await callTool(module, 'upload_caption', { video_id: V2, language: 'en', caption_url: `https://media.example.com/${name}` }, ctx);
+    if (format) assert.equal(payload.format, format, name);
+    else assert.match(payload.error, /did not return a caption file YouTube takes: SubRip \(\.srt\), WebVTT \(\.vtt\), SubViewer \(\.sbv\), TTML or SCC/, name);
+  }
+  const video = await callTool(module, 'upload_caption', { video_id: V2, language: 'en', caption_url: 'https://media.example.com/launch.mp4' }, ctx);
+  assert.match(video.payload.error, /did not return a caption file/, 'a binary file is refused');
+  assert.equal(fetch.calls.filter((call) => call.method === 'POST').length, 5, 'only the caption files went to YouTube');
+
+  const sent = fetch.calls.length;
+  const long = await callTool(module, 'upload_caption', { video_id: V2, language: 'es', caption_url: 'https://media.example.com/pt.srt', name: 'ğ'.repeat(76) }, ctx);
+  assert.match(long.payload.error, /The track name is 152 bytes; YouTube allows 150\. Nothing was changed\./);
+  assert.equal(fetch.calls.length, sent, 'a long name is refused before anything is read');
+});
+
+test('upload_caption explains a track already there and a missing scope, and an unclear outcome sends it to list_captions', async () => {
+  const args = { video_id: V2, language: 'es', caption_url: 'https://media.example.com/es.srt' };
+  const answer = (status, message) => setup(youtube({ [`POST ${API}/upload/youtube/v3/captions`]: () => jsonResponse(status, { error: { code: status, message } }) }));
+
+  const exists = answer(409, 'The caption track already exists.');
+  const again = await callTool(exists.module, 'upload_caption', args, exists.ctx);
+  assert.match(again.payload.error, /^The video already has a caption track in es with this name \(list_captions shows it\): give another name, or delete that track first \(HTTP 409\)\./);
+  assert.match(again.payload.error, /Nothing was changed\.$/);
+
+  const unscoped = answer(403, 'Request had insufficient authentication scopes.');
+  const refused = await callTool(unscoped.module, 'upload_caption', args, unscoped.ctx);
+  assert.match(refused.payload.error, /caption tracks need the youtube\.force-ssl scope \(connect YouTube again to grant it\)/);
+
+  const down = answer(503, 'Backend Error');
+  const unclear = await callTool(down.module, 'upload_caption', args, down.ctx);
+  assert.equal(unclear.payload.outcome, 'unknown');
+  assert.equal(unclear.payload.check, 'list_captions');
+  assert.match(unclear.payload.error, /Call list_captions to see whether it was/);
+  assert.equal(down.fetch.calls.filter((call) => call.method === 'POST').length, 1, 'a write is never sent twice');
+});
+
 test('playlists: list (private ones too for the connected channel), create, add a video, list its items', async () => {
   const { module, fetch, ctx } = setup(youtube());
   const listed = await callTool(module, 'list_playlists', {}, ctx);
@@ -793,6 +994,7 @@ test('writes refuse a connected channel that is not chosen, before anything is c
     ['add_to_playlist', { playlist_id: 'PLnewPlaylist00000000000', video_id: V1 }],
     ['set_thumbnail', { video_id: V1, image_url: 'https://media.example.com/thumb.jpg' }],
     ['upload_video', { video_url: 'https://media.example.com/launch.mp4', title: 'X', privacy_status: 'private', contains_synthetic_media: false }],
+    ['upload_caption', { video_id: V1, language: 'en', caption_url: 'https://media.example.com/es.srt' }],
   ]) {
     const { payload } = await callTool(module, tool, args, ctx);
     assert.match(payload.error, new RegExp(`The channel ${CH} is not among the channels chosen for this connection\\. Use one of: ${OTHER}`), tool);
