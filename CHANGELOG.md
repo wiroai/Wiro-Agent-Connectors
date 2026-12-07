@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-07)
 
 - `youtube`: the note `upload_video` returns, and the warning `update_video` gives when a video stays private, no longer say an unaudited Google Cloud project keeps uploads private: YouTube lifted that rule on 2 November 2026. They now point to YouTube Studio for why YouTube kept a video private, such as the channel's own settings. The README's setup and limits say the same, and that the audit is for a larger daily quota.
 
