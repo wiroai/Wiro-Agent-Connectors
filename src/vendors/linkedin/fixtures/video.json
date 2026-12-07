@@ -1,0 +1,12 @@
+{
+  "owner": "urn:li:organization:12345678",
+  "id": "urn:li:video:C5F10AQexampleVideo",
+  "downloadUrlExpiresAt": 1796700000000,
+  "downloadUrl": "https://dms.licdn.com/playlist/vid/v2/C5F10AQexampleVideo/mp4-720p-30fp-crf28/0/1796600000000?e=1796700000&v=beta&t=exampleSignature",
+  "status": "AVAILABLE",
+  "duration": 42500,
+  "aspectRatioWidth": 9,
+  "aspectRatioHeight": 16,
+  "thumbnail": "https://media.licdn.com/dms/image/v2/C5F10AQexampleVideo/videocover-high/0/1796600000000?e=1797200000&v=beta&t=exampleSignature",
+  "captions": []
+}

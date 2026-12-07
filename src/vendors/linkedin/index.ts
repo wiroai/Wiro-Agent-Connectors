@@ -1,5 +1,6 @@
 // LinkedIn, through the versioned LinkedIn REST API on https://api.linkedin.com
-// (Posts and Images APIs) and the member's profile on /v2/me or /v2/userinfo.
+// (Posts, Images and Videos APIs) and the member's profile on /v2/me or
+// /v2/userinfo.
 //
 // Credentials:
 // - `access_token`: the current OAuth access token of the member who signed
@@ -18,16 +19,47 @@
 //
 // Image uploads go to the address LinkedIn's initializeUpload returns, on
 // https://www.linkedin.com (or https://api.linkedin.com), with the same token.
+// Videos go up in parts of about 4 MB to the signed addresses the Videos API
+// returns, without the token, each part read from the video URL by byte range,
+// across calls with a cursor (video.ts); a post carries a video once LinkedIn
+// has processed it.
 
-import { apiTools, defineConnector, OutcomeUnknown, ToolFailure, truncate, type ApiRequest, type ToolHelpers } from '../../core/index.js';
+import { apiTools, defineConnector, formatNumber, OutcomeUnknown, ToolFailure, truncate, type ApiRequest, type ToolHelpers } from '../../core/index.js';
 import { sniffImage } from './image.js';
 import { fromLittle, toLittle } from './little.js';
+import { readPart, SourceProblem, type SourcePart } from './source.js';
+import {
+  awaitProcessing,
+  exclusive,
+  finalize,
+  FIRST_READ_BYTES,
+  forget,
+  keepUntil,
+  MAX_VIDEO_BYTES,
+  MIN_VIDEO_BYTES,
+  processingFailed,
+  recall,
+  remember,
+  sendParts,
+  sniffVideo,
+  sourceKey,
+  START_AGAIN,
+  strongEtag,
+  uploadPlan,
+  unreadableNext,
+  videoStatus,
+  videoStatusIfShown,
+  type SendOutcome,
+  type VideoStatus,
+  type VideoUpload,
+} from './video.js';
 
 /** The LinkedIn-Version every /rest/ request names. LinkedIn retires each version about a year after its release. */
 const LINKEDIN_VERSION = '202611';
 const MAX_TEXT = 3000;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const POST_ID = '^urn:li:(share|ugcPost):[0-9]{1,30}$';
+const VIDEO_URN = '^urn:li:video:[A-Za-z0-9_-]{1,200}$';
 const HTTPS_URL = { type: 'string' as const, format: 'uri' as const, pattern: '^https://', maxLength: 2000 };
 
 type AuthorKind = 'organization' | 'member';
@@ -153,10 +185,10 @@ async function resolveAuthor(h: ToolHelpers, wanted: AuthorKind | undefined): Pr
   return { kind, urn: `urn:li:person:${me.id}` };
 }
 
-function refusedPost(kind: AuthorKind): string {
+function refusedPost(kind: AuthorKind, what = 'post'): string {
   return kind === 'organization'
-    ? 'LinkedIn refused to post for the organization: the connection needs the w_organization_social permission, and the member an administrator or content admin role on that Page'
-    : 'LinkedIn refused to post for the member: the connection needs the w_member_social permission (from the Community Management API or the Share on LinkedIn product)';
+    ? `LinkedIn refused to ${what} for the organization: the connection needs the w_organization_social permission, and the member an administrator or content admin role on that Page`
+    : `LinkedIn refused to ${what} for the member: the connection needs the w_member_social permission (from the Community Management API or the Share on LinkedIn product)`;
 }
 
 function contentKind(content: any): string {
@@ -228,6 +260,108 @@ async function uploadImage(h: ToolHelpers, author: Author, url: string, what: st
   return image;
 }
 
+/** A video as get_video shows it: status, owner, length and shape, and what to do next. */
+function trimVideo(video: any): Record<string, unknown> {
+  const width = video?.aspectRatioWidth;
+  const height = video?.aspectRatioHeight;
+  const status = typeof video?.status === 'string' ? video.status : undefined;
+  return compact({
+    id: video?.id,
+    status,
+    owner: video?.owner,
+    duration_seconds: typeof video?.duration === 'number' && video.duration > 0 ? Math.round(video.duration / 100) / 10 : undefined,
+    aspect_ratio: typeof width === 'number' && typeof height === 'number' && width > 0 && height > 0 ? `${width}:${height}` : undefined,
+    failure_reason: video?.processingFailureReason,
+    next: status ? VIDEO_NEXT[status] : undefined,
+  });
+}
+
+const VIDEO_NEXT: Record<string, string> = {
+  WAITING_UPLOAD: 'The upload is not finished: go on with upload_video and its cursor.',
+  PROCESSING: 'LinkedIn is processing the video, usually for a minute or two: ask again with get_video until status is AVAILABLE.',
+  AVAILABLE: 'Ready: publish it with create_post, video.id set to this id.',
+  PROCESSING_FAILED: 'LinkedIn could not process the video: check the file (MP4, 3 seconds to 30 minutes, 75 KB to 500 MB) and upload it again.',
+};
+
+/** A refused post with a video whose status could not be read first. */
+const VIDEO_NOT_TAKEN =
+  'LinkedIn did not accept the post: its video may not be ready yet (still processing: wait a minute and post again; or its upload '
+  + 'not finished: finish it with upload_video), or it was uploaded for another author';
+
+const UPLOAD_GO_ON =
+  'call upload_video again with the same video_url and author and cursor set to nextCursor, until done is true. Each call sends the '
+  + 'parts not sent yet, none twice. Go on soon: the upload is kept for a day at most.';
+
+function uploadCursor(upload: VideoUpload): Record<string, string | number> {
+  return { v: upload.video, n: upload.total, u: upload.source, o: upload.owner };
+}
+
+/** An upload with parts still to send: how far it got, and the cursor to go on with. */
+function uploadProgress(upload: VideoUpload, cursor: string, outcome: Extract<SendOutcome, { kind: 'more' }>): Record<string, unknown> {
+  // A call that stopped for a problem says so first: going on before it is dealt with would stop the same way.
+  const first = outcome.stopped
+    ? `Deal with what stopped says first${outcome.retryAfter !== undefined ? ` (wait ${outcome.retryAfter} seconds)` : ''}, then `
+    : 'To go on, ';
+  const last = upload.parts[upload.ids.length - 1];
+  return compact({
+    done: false,
+    video_id: upload.video,
+    parts_sent: upload.ids.length,
+    parts_total: upload.parts.length,
+    bytes_sent: last ? last.last + 1 : 0,
+    bytes_total: upload.total,
+    stopped: outcome.stopped,
+    retryAfter: outcome.retryAfter,
+    nextCursor: cursor,
+    next: `${first}${UPLOAD_GO_ON}`,
+  });
+}
+
+/** A finished upload: the video URN, LinkedIn's status of it, and what to do next. */
+function uploadDone(video: string, status: VideoStatus | undefined, total: number | undefined): Record<string, unknown> {
+  const available = status?.status === 'AVAILABLE';
+  let next = 'LinkedIn is processing the video, usually for a minute or two: call get_video until status is AVAILABLE, then publish it '
+    + 'with create_post, video.id set to video_id.';
+  if (available) next = 'The video is ready: publish it with create_post, video.id set to video_id.';
+  else if (status?.unreadable) next = unreadableNext(video);
+  return compact({ done: true, video_id: video, status: status?.status, bytes: total, next });
+}
+
+/**
+ * Sends the parts still missing, then finishes the upload and waits a little
+ * for LinkedIn's processing. Call it as the upload's only sender (exclusive).
+ */
+async function carryOn(h: ToolHelpers, upload: VideoUpload, videoUrl: string, started: number, held?: SourcePart, heldSince?: number): Promise<Record<string, unknown>> {
+  const cursor = h.makeCursor(uploadCursor(upload));
+  if (upload.ids.length < upload.parts.length) {
+    const outcome = await sendParts(h, { upload, videoUrl, started, ...(held ? { held } : {}), ...(heldSince !== undefined ? { heldSince } : {}) });
+    if (outcome.kind === 'more') return uploadProgress(upload, cursor, outcome);
+  } else {
+    // Every part went in an earlier call, whose finish had no clear answer: finish only if LinkedIn still waits for it.
+    const status = await videoStatusIfShown(h, upload.video);
+    if (status.unreadable) {
+      throw new ToolFailure(
+        'Every part was sent, but LinkedIn does not show this connection its videos, so whether the upload was finished cannot be '
+          + `told here: publish the video with create_post, video.id set to ${upload.video}. If LinkedIn answers that its upload is not `
+          + `finished, ${START_AGAIN.charAt(0).toLowerCase()}${START_AGAIN.slice(1)}`,
+      );
+    }
+    if (status.status === 'PROCESSING' || status.status === 'AVAILABLE') {
+      forget(upload.video);
+      return uploadDone(upload.video, status, upload.total);
+    }
+    if (status.status === 'PROCESSING_FAILED') {
+      forget(upload.video);
+      throw processingFailed(upload.video, status.reason);
+    }
+  }
+  await finalize(h, upload, cursor);
+  forget(upload.video);
+  const status = await awaitProcessing(h, upload.video, started);
+  if (status?.status === 'PROCESSING_FAILED') throw processingFailed(upload.video, status.reason);
+  return uploadDone(upload.video, status, upload.total);
+}
+
 interface ImageArg {
   url: string;
   alt_text?: string;
@@ -239,6 +373,7 @@ interface PostArgs {
   images?: ImageArg[];
   image_title?: string;
   article?: { url: string; title: string; description?: string; thumbnail_url?: string };
+  video?: { id: string; title?: string };
   visibility: 'PUBLIC' | 'CONNECTIONS' | 'LOGGED_IN';
   disable_reshare: boolean;
 }
@@ -411,8 +546,8 @@ const connector = defineConnector({
       description:
         'Publishes a post on LinkedIn right away, as the organization (Page) or as the member: text up to 3,000 characters, '
         + 'with #hashtags and @[Name](urn:li:organization:123) mentions; optionally up to 20 images from public https URLs '
-        + '(JPEG, PNG or GIF, with alt text), or an article link with its title, description and thumbnail image (LinkedIn does not read the page for them). '
-        + 'Returns the post URN and its link. LinkedIn has no drafts here: the post goes live. A member post whose outcome is unclear '
+        + '(JPEG, PNG or GIF, with alt text), an article link with its title, description and thumbnail image (LinkedIn does not read the page for them), '
+        + 'or a video uploaded with upload_video once get_video says AVAILABLE. Returns the post URN and its link. LinkedIn has no drafts here: the post goes live. A member post whose outcome is unclear '
         + 'cannot be checked with list_posts on most apps: look at the member\'s LinkedIn profile instead.',
       inputSchema: {
         type: 'object',
@@ -423,7 +558,7 @@ const connector = defineConnector({
             type: 'array',
             minItems: 1,
             maxItems: 20,
-            description: 'Images to attach, in order: one image, or 2 to 20 for a multi-image post. Not with article.',
+            description: 'Images to attach, in order: one image, or 2 to 20 for a multi-image post. Not with article or video.',
             items: {
               type: 'object',
               properties: {
@@ -437,7 +572,7 @@ const connector = defineConnector({
           image_title: { type: 'string', maxLength: 200, description: 'A title for a single image.' },
           article: {
             type: 'object',
-            description: 'A link to share as an article card. Not with images.',
+            description: 'A link to share as an article card. Not with images or video.',
             properties: {
               url: { ...HTTPS_URL, description: 'The article URL.' },
               title: { type: 'string', minLength: 1, maxLength: 400, description: 'The title shown on the card.' },
@@ -445,6 +580,16 @@ const connector = defineConnector({
               thumbnail_url: { ...HTTPS_URL, description: 'A public https URL of a JPEG, PNG or GIF thumbnail for the card.' },
             },
             required: ['url', 'title'],
+            additionalProperties: false,
+          },
+          video: {
+            type: 'object',
+            description: 'A video to post, uploaded with upload_video for the same author, once get_video says AVAILABLE. Not with images or article.',
+            properties: {
+              id: { type: 'string', pattern: VIDEO_URN, description: 'The video URN from upload_video, such as urn:li:video:C5F10AQGKQg_6y2a4sQ.' },
+              title: { type: 'string', maxLength: 200, description: 'A title for the video.' },
+            },
+            required: ['id'],
             additionalProperties: false,
           },
           visibility: {
@@ -459,7 +604,7 @@ const connector = defineConnector({
         additionalProperties: false,
       },
       async run(args: PostArgs, h) {
-        if (args.images && args.article) throw new ToolFailure('Give images or article, not both. Nothing was posted.');
+        if ([args.images, args.article, args.video].filter(Boolean).length > 1) throw new ToolFailure('Give one of images, article or video, not more. Nothing was posted.');
         if (args.image_title !== undefined && args.images?.length !== 1) throw new ToolFailure('image_title is for a post with exactly one image. Nothing was posted.');
         const author = await resolveAuthor(h, args.author);
         if (author.kind === 'organization' && args.visibility === 'CONNECTIONS') {
@@ -468,6 +613,7 @@ const connector = defineConnector({
 
         // Every image is on LinkedIn before the post is made, so a bad image posts nothing.
         let content: Record<string, unknown> | undefined;
+        let unchecked = false;
         if (args.images) {
           const images = args.images;
           const uploaded: Array<{ id: string; altText?: string }> = [];
@@ -481,6 +627,25 @@ const connector = defineConnector({
         } else if (args.article) {
           const thumbnail = args.article.thumbnail_url ? await uploadImage(h, author, args.article.thumbnail_url, 'thumbnail image') : undefined;
           content = { article: compact({ source: args.article.url, title: args.article.title, description: args.article.description, thumbnail }) };
+        } else if (args.video) {
+          // A post carries only a processed video of its own author: anything else would fail or post a broken video.
+          // When LinkedIn does not show the connection its videos, the post goes as it is, and LinkedIn checks the video itself.
+          const video = await videoStatusIfShown(h, args.video.id);
+          unchecked = video.unreadable === true;
+          if (video.owner && video.owner !== author.urn) {
+            throw new ToolFailure(
+              `The video was uploaded for ${video.owner}, and only that author can post it: give that author, or upload the video again for ${author.urn}. Nothing was posted.`,
+            );
+          }
+          if (!unchecked && video.status !== 'AVAILABLE') {
+            if (video.status === 'PROCESSING_FAILED') throw processingFailed(args.video.id, video.reason);
+            throw new ToolFailure(
+              video.status === 'WAITING_UPLOAD'
+                ? 'The video\'s upload is not finished: go on with upload_video and its cursor first. Nothing was posted.'
+                : `LinkedIn is still processing the video${video.status ? ` (${video.status})` : ''}: call get_video until status is AVAILABLE, usually a minute or two, then post. Nothing was posted.`,
+            );
+          }
+          content = { media: compact({ id: args.video.id, title: args.video.title }) };
         }
 
         let response: Awaited<ReturnType<ToolHelpers['api']>>;
@@ -498,7 +663,11 @@ const connector = defineConnector({
               isReshareDisabledByAuthor: args.disable_reshare,
             }),
             write: true,
-            errors: { 403: refusedPost(author.kind), 422: 'LinkedIn did not accept the post' },
+            errors: {
+              403: refusedPost(author.kind),
+              422: 'LinkedIn did not accept the post',
+              ...(unchecked ? { 400: VIDEO_NOT_TAKEN, 422: VIDEO_NOT_TAKEN } : {}),
+            },
           });
         } catch (error) {
           if (error instanceof OutcomeUnknown && author.kind === 'member') {
@@ -525,6 +694,125 @@ const connector = defineConnector({
           images: args.images?.length,
           note: id ? undefined : 'LinkedIn created the post but sent back no post URN, so there is no link to it. Find it with list_posts.',
         });
+      },
+    },
+    {
+      name: 'upload_video',
+      kind: 'create',
+      check: 'get_video',
+      title: 'Upload a video to LinkedIn',
+      description:
+        'Uploads an MP4 video (75 KB to 500 MB, 3 seconds to 30 minutes) from a public https URL to LinkedIn, for a post by the '
+        + 'organization (Page) or the member. It goes up in parts of about 4 MB, each read from the URL by byte range just before it is '
+        + 'sent, for about 35 seconds a call: while done is false, call again with the same video_url and author and cursor set to '
+        + 'nextCursor. When done is true, LinkedIn processes the video: once its status is AVAILABLE (here or from get_video), publish it '
+        + 'with create_post and video.id; a connection LinkedIn does not show its videos gets no status, and posts after a minute or two. '
+        + 'The video shows nowhere until a post carries it. Upload each video once: when the outcome is unclear, ask get_video about '
+        + 'video_id first.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          video_url: { ...HTTPS_URL, description: 'A public https URL of the MP4 video.' },
+          author: {
+            ...AUTHOR_SCHEMA,
+            description:
+              'Who will post the video, which only that author can: organization (the connection\'s Page) or member (the member who '
+              + 'signed in, which needs w_member_social). Default: organization when an organization ID is set, otherwise member.',
+          },
+          cursor: {
+            type: 'string',
+            maxLength: 2000,
+            description: 'nextCursor from the previous result, while done is false: goes on with that upload. Give the same video_url and author with it. Leave out to start an upload.',
+          },
+        },
+        required: ['video_url'],
+        additionalProperties: false,
+      },
+      async run(args: { video_url: string; author?: AuthorKind; cursor?: string }, h) {
+        const started = Date.now();
+        const carried = h.cursor(args.cursor);
+        const author = await resolveAuthor(h, args.author);
+        if (carried) {
+          const { v: video, n: total, u: source, o: owner } = carried;
+          if (typeof video !== 'string' || !new RegExp(VIDEO_URN).test(video) || typeof total !== 'number' || typeof source !== 'string' || typeof owner !== 'string') {
+            throw new ToolFailure('The cursor holds no upload: pass nextCursor unchanged, or leave cursor out to start a new upload. Nothing was changed.');
+          }
+          if (source !== (await sourceKey(args.video_url))) {
+            throw new ToolFailure('The cursor belongs to an upload of another video_url: give the video_url it started with, or leave cursor out to start a new upload. Nothing was changed.');
+          }
+          if (owner !== author.urn) {
+            throw new ToolFailure(`The cursor belongs to an upload for ${owner}: give the author it started with. Nothing was changed.`);
+          }
+          return exclusive(video, async () => {
+            const upload = recall(video);
+            if (upload && upload.owner === owner && upload.source === source) return carryOn(h, upload, args.video_url, started);
+            // Without the part addresses, LinkedIn can still say whether the upload was finished.
+            const status = await videoStatusIfShown(h, video);
+            if (status.status === 'PROCESSING' || status.status === 'AVAILABLE') return uploadDone(video, status, total);
+            if (status.status === 'PROCESSING_FAILED') throw processingFailed(video, status.reason);
+            throw new ToolFailure(
+              'This host no longer holds the upload\'s part addresses (it restarted, or the upload is more than a day old), and LinkedIn '
+                + `${status.unreadable ? 'does not show this connection its videos' : 'cannot say which parts it has'}. ${START_AGAIN}`,
+            );
+          });
+        }
+
+        const readStarted = Date.now();
+        let first: SourcePart;
+        try {
+          first = await readPart(h, args.video_url, 0, FIRST_READ_BYTES - 1);
+        } catch (error) {
+          if (error instanceof SourceProblem) throw new ToolFailure(`${error.message} Nothing was changed.`);
+          throw error;
+        }
+        const kind = sniffVideo(first.bytes);
+        if (kind === 'mov') throw new ToolFailure('The video is a MOV file, and LinkedIn takes MP4 videos: convert it to MP4 first. Nothing was changed.');
+        if (!kind) throw new ToolFailure('The video URL did not return an MP4 video, the format LinkedIn takes. Nothing was changed.');
+        if (first.total < MIN_VIDEO_BYTES || first.total > MAX_VIDEO_BYTES) {
+          throw new ToolFailure(`The video is ${formatNumber(first.total)} bytes; LinkedIn takes videos of 75 KB to 500 MB. Nothing was changed.`);
+        }
+        // Opening the upload only reserves the video's URN: nothing shows until a post carries the video.
+        const { data } = await h.api({
+          method: 'POST',
+          path: '/rest/videos',
+          query: { action: 'initializeUpload' },
+          json: { initializeUploadRequest: { owner: author.urn, fileSizeBytes: first.total, uploadCaptions: false, uploadThumbnail: false } },
+          errors: { 403: refusedPost(author.kind, 'upload a video') },
+        });
+        const plan = uploadPlan(data?.value, first.total, h.origins);
+        if (typeof plan === 'string') throw new ToolFailure(`${plan} Nothing was changed.`);
+        const etag = strongEtag(first);
+        const upload: VideoUpload = {
+          video: plan.video,
+          owner: author.urn,
+          total: first.total,
+          source: await sourceKey(args.video_url),
+          ...(etag ? { etag } : {}),
+          token: plan.token,
+          parts: plan.parts,
+          ids: [],
+          keepUntil: keepUntil(Date.now(), plan.expiresAt),
+        };
+        remember(upload);
+        return exclusive(upload.video, () => carryOn(h, upload, args.video_url, started, first, readStarted));
+      },
+    },
+    {
+      name: 'get_video',
+      kind: 'read',
+      title: 'Get a LinkedIn video',
+      description:
+        'Returns a video uploaded with upload_video, by its URN (urn:li:video:...): its status (WAITING_UPLOAD while the upload is not '
+        + 'finished, PROCESSING, AVAILABLE once a post can carry it, or PROCESSING_FAILED with the reason), owner, length and aspect ratio.',
+      inputSchema: {
+        type: 'object',
+        properties: { video_id: { type: 'string', pattern: VIDEO_URN, description: 'The video URN from upload_video, such as urn:li:video:C5F10AQGKQg_6y2a4sQ.' } },
+        required: ['video_id'],
+        additionalProperties: false,
+      },
+      async run(args: { video_id: string }, h) {
+        const { data } = await videoStatus(h, args.video_id);
+        return trimVideo(data);
       },
     },
     {
