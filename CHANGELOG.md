@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-07)
 
 - `tiktok`: direct posts follow TikTok's Content Sharing Guidelines, which TikTok's audit of an app's posting checks. Breaking for callers of `post_video` and `post_photos`:
   - `post_video` and `post_photos` only publish (Direct Post), and need `creator_nickname`, the account the person saw (its nickname or username, as `get_creator_info` gives it now), and `privacy_level`, which has no default and must be one of the creator's options. A post to another account than the one connected now is refused.
