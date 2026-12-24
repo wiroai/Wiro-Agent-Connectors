@@ -1,0 +1,57 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('11111111-2222-4333-8444-555555555555')/messages/$entity",
+  "@odata.etag": "W/\"CQAAABYAAADHcgC8Hl9tRZ/hc1wEUs1TAAAwR4Hg\"",
+  "id": "AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AAA=",
+  "conversationId": "AAQkAGVmMDEzMTM4LTZmYWUtNDdkNAA=",
+  "receivedDateTime": "2026-12-24T08:14:03Z",
+  "hasAttachments": true,
+  "subject": "Offer for the spring campaign",
+  "bodyPreview": "Hi Adele,\r\n\r\nThe offer is attached. Could you check the numbers on page 2?",
+  "importance": "high",
+  "isRead": false,
+  "isDraft": false,
+  "from": {
+    "emailAddress": {
+      "name": "Alex Wilber",
+      "address": "alex@example.com"
+    }
+  },
+  "toRecipients": [
+    {
+      "emailAddress": {
+        "name": "Adele Vance",
+        "address": "adele@example.com"
+      }
+    }
+  ],
+  "sentDateTime": "2026-12-24T08:14:01Z",
+  "categories": [
+    "Blue category"
+  ],
+  "parentFolderId": "AAMkAGVmMDEzAAA-inbox=",
+  "webLink": "https://outlook.office365.com/owa/?ItemID=AAkALgAAAAAA&exvsurl=1&viewmodel=ReadMessageItem",
+  "ccRecipients": [
+    {
+      "emailAddress": {
+        "name": "Megan Bowen",
+        "address": "megan@example.com"
+      }
+    }
+  ],
+  "bccRecipients": [],
+  "replyTo": [
+    {
+      "emailAddress": {
+        "name": "Offers",
+        "address": "offers@example.com"
+      }
+    }
+  ],
+  "flag": {
+    "flagStatus": "flagged"
+  },
+  "body": {
+    "contentType": "text",
+    "content": "Hi Adele,\r\n\r\nThe offer is attached. Could you check the numbers on page 2?\r\n\r\nAlex\r\n"
+  }
+}

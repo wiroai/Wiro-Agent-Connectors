@@ -1,0 +1,44 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(microsoft.graph.searchResponse)",
+  "value": [
+    {
+      "searchTerms": [
+        "budget"
+      ],
+      "hitsContainers": [
+        {
+          "total": 41,
+          "moreResultsAvailable": true,
+          "hits": [
+            {
+              "hitId": "01NKDM7HMOJTVYMDOSXFDK2QJDXCDI3WUK",
+              "rank": 1,
+              "summary": "The <c0>budget</c0> for 2027 &amp; the plan<ddd/>",
+              "resource": {
+                "@odata.type": "#microsoft.graph.driveItem",
+                "id": "01NKDM7HMOJTVYMDOSXFDK2QJDXCDI3WUK",
+                "name": "Budget 2027.xlsx",
+                "size": 20314,
+                "webUrl": "https://example.sharepoint.com/sites/finance/Shared%20Documents/Budget%202027.xlsx",
+                "lastModifiedDateTime": "2026-12-22T10:15:00Z",
+                "lastModifiedBy": {
+                  "user": {
+                    "displayName": "Alex Wilber",
+                    "email": "alex@example.com"
+                  }
+                },
+                "parentReference": {
+                  "siteId": "example.sharepoint.com,6641,1c1c",
+                  "driveId": "b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7",
+                  "sharepointIds": {
+                    "listId": "c61a"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('11111111-2222-4333-8444-555555555555')/messages(id,conversationId,subject)",
+  "value": [
+    {
+      "@odata.etag": "W/\"CQAAABYAAADHcgC8Hl9tRZ/hc1wEUs1TAAAwR4Hg\"",
+      "id": "AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AAA=",
+      "conversationId": "AAQkAGVmMDEzMTM4LTZmYWUtNDdkNAA=",
+      "receivedDateTime": "2026-12-24T08:14:03Z",
+      "hasAttachments": true,
+      "subject": "Offer for the spring campaign",
+      "bodyPreview": "Hi Adele,\r\n\r\nThe offer is attached. Could you check the numbers on page 2?",
+      "importance": "high",
+      "isRead": false,
+      "isDraft": false,
+      "from": {
+        "emailAddress": {
+          "name": "Alex Wilber",
+          "address": "alex@example.com"
+        }
+      },
+      "toRecipients": [
+        {
+          "emailAddress": {
+            "name": "Adele Vance",
+            "address": "adele@example.com"
+          }
+        }
+      ]
+    },
+    {
+      "@odata.etag": "W/\"CQAAABYAAADHcgC8Hl9tRZ/hc1wEUs1TAAAwR4Hf\"",
+      "id": "AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AAB=",
+      "conversationId": "AAQkAGVmMDEzMTM4LTZmYWUtNDdkNBB=",
+      "receivedDateTime": "2026-12-23T16:02:41Z",
+      "hasAttachments": false,
+      "subject": "Lunch on Friday?",
+      "bodyPreview": "",
+      "importance": "normal",
+      "isRead": true,
+      "isDraft": false,
+      "from": {
+        "emailAddress": {
+          "name": "Megan Bowen",
+          "address": "megan@example.com"
+        }
+      },
+      "toRecipients": [
+        {
+          "emailAddress": {
+            "name": "Adele Vance",
+            "address": "adele@example.com"
+          }
+        },
+        {
+          "emailAddress": {
+            "name": "Alex Wilber",
+            "address": "alex@example.com"
+          }
+        }
+      ]
+    }
+  ],
+  "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$orderby=receivedDateTime%20desc&$top=2&$select=id%2csubject&$skip=2"
+}

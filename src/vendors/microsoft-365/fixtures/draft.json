@@ -1,0 +1,29 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('11111111-2222-4333-8444-555555555555')/messages/$entity",
+  "id": "AAkALgAAAAAA-draft=",
+  "conversationId": "AAQkAGVmMDEzMTM4LTZmYWUtNDdkNCC=",
+  "subject": "Minutes of the Monday meeting",
+  "isDraft": true,
+  "toRecipients": [
+    {
+      "emailAddress": {
+        "name": "Alex Wilber",
+        "address": "alex@example.com"
+      }
+    }
+  ],
+  "ccRecipients": [
+    {
+      "emailAddress": {
+        "name": "Megan Bowen",
+        "address": "megan@example.com"
+      }
+    }
+  ],
+  "bccRecipients": [],
+  "body": {
+    "contentType": "text",
+    "content": "Hi both"
+  },
+  "webLink": "https://outlook.office365.com/owa/?ItemID=AAkALgAAAAAA-draft&exvsurl=1&viewmodel=ReadMessageItem"
+}

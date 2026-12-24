@@ -1,6 +1,6 @@
 ---
 name: wiro-agent-connectors
-description: Connect an AI agent or MCP client to Gmail, Google Ads, Google Drive, YouTube, Instagram, LinkedIn, Shopify, Notion, WordPress, Mailchimp and 35 more services through the open-source Wiro Agent Connectors (npm @wiro-ai/wiro-agent-connectors), one stdio MCP server per service, started with npx and the user's own credentials. Covers picking the connector and its environment variables, adding it to Claude Code, Claude Desktop or Cursor, limiting it to chosen accounts, how its tools behave, and loading the modules into your own MCP host. Use when the user wants their agent to work with one of these services through MCP, asks for an MCP server for a service that has no official one, or mentions wiro-agent-connectors.
+description: Connect an AI agent or MCP client to Gmail, Microsoft 365, Google Ads, Google Drive, YouTube, Instagram, LinkedIn, Shopify, Notion, WordPress, Mailchimp and 35 more services through the open-source Wiro Agent Connectors (npm @wiro-ai/wiro-agent-connectors), one stdio MCP server per service, started with npx and the user's own credentials. Covers picking the connector and its environment variables, adding it to Claude Code, Claude Desktop or Cursor, limiting it to chosen accounts, how its tools behave, and loading the modules into your own MCP host. Use when the user wants their agent to work with one of these services through MCP, asks for an MCP server for a service that has no official one, or mentions wiro-agent-connectors.
 ---
 
 # Wiro Agent Connectors
@@ -24,6 +24,7 @@ The connectors by area, named as `--list` prints them:
 | Social and video | `bluesky`, `facebook-pages`, `instagram`, `linkedin`, `mastodon`, `pinterest`, `reddit`, `threads`, `tiktok`, `tumblr`, `twitter` (X), `youtube` |
 | Ads and analytics | `google-ads`, `meta-ads`, `ga4`, `google-search-console`, `google-merchant-center` |
 | Google services | `blogger`, `gmail`, `google-business`, `google-calendar`, `google-drive`, `google-play`, `firebase` |
+| Microsoft 365 | `microsoft-365` (Outlook mail and calendar, OneDrive and SharePoint files, Teams) |
 | Mobile apps and attribution | `apple-appstore`, `adapty`, `revenuecat`, `adjust`, `roasit` |
 | Writing and knowledge | `beehiiv`, `devto`, `hashnode`, `notion`, `qiita`, `kaggle` |
 | Email and CRM | `apollo`, `brevo`, `mailchimp`, `sendgrid` |

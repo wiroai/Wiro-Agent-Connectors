@@ -1,0 +1,59 @@
+{
+  "value": [
+    {
+      "searchTerms": [
+        "budget"
+      ],
+      "hitsContainers": [
+        {
+          "total": 2,
+          "moreResultsAvailable": false,
+          "hits": [
+            {
+              "hitId": "AAMkAGIAA1=",
+              "rank": 1,
+              "summary": "the <c0>budget</c0> is ready",
+              "resource": {
+                "@odata.type": "#microsoft.graph.chatMessage",
+                "id": "1766562949616",
+                "createdDateTime": "2026-12-24T07:55:49Z",
+                "importance": "normal",
+                "webLink": "https://teams.microsoft.com/l/message/19%3A1c5b/1766562949616",
+                "from": {
+                  "emailAddress": {
+                    "name": "Alex Wilber",
+                    "address": "alex@example.com"
+                  }
+                },
+                "chatId": "19:1c5b01696d2e4a179c292bc9cf04e63b@thread.v2",
+                "channelIdentity": {}
+              }
+            },
+            {
+              "hitId": "AAMkAGIAA2=",
+              "rank": 2,
+              "summary": "<c0>Budget</c0> for the fair",
+              "resource": {
+                "@odata.type": "#microsoft.graph.chatMessage",
+                "id": "1766400000001",
+                "createdDateTime": "2026-12-22T10:40:00Z",
+                "subject": "Trade fair",
+                "webLink": "https://teams.microsoft.com/l/message/19%3A4a95/1766400000001",
+                "from": {
+                  "emailAddress": {
+                    "name": "Megan Bowen",
+                    "address": "megan@example.com"
+                  }
+                },
+                "channelIdentity": {
+                  "teamId": "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b",
+                  "channelId": "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

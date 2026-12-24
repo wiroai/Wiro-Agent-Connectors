@@ -1,0 +1,19 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('11111111-2222-4333-8444-555555555555')/mailFolders(id,displayName,childFolderCount,unreadItemCount,totalItemCount)",
+  "value": [
+    {
+      "id": "AAMkAGVmMDEzAAA-inbox=",
+      "displayName": "Inbox",
+      "childFolderCount": 2,
+      "unreadItemCount": 7,
+      "totalItemCount": 412
+    },
+    {
+      "id": "AAMkAGVmMDEzAAA-archive=",
+      "displayName": "Archive",
+      "childFolderCount": 0,
+      "unreadItemCount": 0,
+      "totalItemCount": 1905
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Me/messages/$entity",
+  "id": "AAkALgAAAAAA-reply=",
+  "conversationId": "AAQkAGVmMDEzMTM4LTZmYWUtNDdkNAA=",
+  "subject": "Re: Offer for the spring campaign",
+  "isDraft": true,
+  "toRecipients": [
+    {
+      "emailAddress": {
+        "name": "Offers",
+        "address": "offers@example.com"
+      }
+    }
+  ],
+  "ccRecipients": [],
+  "bccRecipients": [],
+  "body": {
+    "contentType": "html",
+    "content": "<html><head>\r\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body dir=\"ltr\"><hr tabindex=\"-1\"><div id=\"divRplyFwdMsg\"><b>From:</b> Alex Wilber</div><div>Hi Adele,</div></body></html>"
+  },
+  "webLink": "https://outlook.office365.com/owa/?ItemID=AAkALgAAAAAA-reply&exvsurl=1&viewmodel=ReadMessageItem"
+}

@@ -1,0 +1,160 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#teams('fbe2bf47-16c8-47cf-b4a5-4b9b187c508b')/channels('19%3A4a95')/messages(replies())",
+  "value": [
+    {
+      "id": "1766500000001",
+      "replyToId": null,
+      "etag": "1766500000001",
+      "messageType": "message",
+      "createdDateTime": "2026-12-23T09:00:00.000Z",
+      "lastModifiedDateTime": "2026-12-23T09:00:00.000Z",
+      "lastEditedDateTime": null,
+      "deletedDateTime": null,
+      "subject": "Trade fair",
+      "summary": null,
+      "chatId": null,
+      "importance": "urgent",
+      "locale": "en-us",
+      "webUrl": "https://teams.microsoft.com/l/message/19%3A4a95/1766500000001",
+      "channelIdentity": {
+        "teamId": "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b",
+        "channelId": "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+      },
+      "policyViolation": null,
+      "eventDetail": null,
+      "from": {
+        "application": null,
+        "device": null,
+        "user": {
+          "id": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+          "displayName": "Megan Bowen",
+          "userIdentityType": "aadUser"
+        }
+      },
+      "body": {
+        "contentType": "html",
+        "content": "<p>Who can take the stand on Saturday?</p>"
+      },
+      "attachments": [],
+      "mentions": [],
+      "reactions": [],
+      "replies": [
+        {
+          "id": "1766500000009",
+          "replyToId": "1766500000001",
+          "etag": "1766500000009",
+          "messageType": "message",
+          "createdDateTime": "2026-12-24T09:00:00.000Z",
+          "lastModifiedDateTime": "2026-12-24T09:00:00.000Z",
+          "lastEditedDateTime": null,
+          "deletedDateTime": null,
+          "subject": null,
+          "summary": null,
+          "chatId": null,
+          "importance": "normal",
+          "locale": "en-us",
+          "webUrl": "https://teams.microsoft.com/l/message/19%3A4a95/1766500000009",
+          "channelIdentity": {
+            "teamId": "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b",
+            "channelId": "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+          },
+          "policyViolation": null,
+          "eventDetail": null,
+          "from": {
+            "application": null,
+            "device": null,
+            "user": {
+              "id": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+              "displayName": "Alex Wilber",
+              "userIdentityType": "aadUser"
+            }
+          },
+          "body": {
+            "contentType": "html",
+            "content": "<p>I can</p>"
+          },
+          "attachments": [],
+          "mentions": [],
+          "reactions": []
+        },
+        {
+          "id": "1766500000005",
+          "replyToId": "1766500000001",
+          "etag": "1766500000005",
+          "messageType": "message",
+          "createdDateTime": "2026-12-23T09:00:00.000Z",
+          "lastModifiedDateTime": "2026-12-23T09:00:00.000Z",
+          "lastEditedDateTime": null,
+          "deletedDateTime": null,
+          "subject": null,
+          "summary": null,
+          "chatId": null,
+          "importance": "normal",
+          "locale": "en-us",
+          "webUrl": "https://teams.microsoft.com/l/message/19%3A4a95/1766500000005",
+          "channelIdentity": {
+            "teamId": "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b",
+            "channelId": "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+          },
+          "policyViolation": null,
+          "eventDetail": null,
+          "from": {
+            "application": null,
+            "device": null,
+            "user": {
+              "id": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+              "displayName": "Adele Vance",
+              "userIdentityType": "aadUser"
+            }
+          },
+          "body": {
+            "contentType": "html",
+            "content": "<p>Not me, sorry</p>"
+          },
+          "attachments": [],
+          "mentions": [],
+          "reactions": []
+        }
+      ]
+    },
+    {
+      "id": "1766400000000",
+      "replyToId": null,
+      "etag": "1766400000000",
+      "messageType": "message",
+      "createdDateTime": "2026-12-22T09:00:00.000Z",
+      "lastModifiedDateTime": "2026-12-22T09:00:00.000Z",
+      "lastEditedDateTime": null,
+      "deletedDateTime": null,
+      "subject": null,
+      "summary": null,
+      "chatId": null,
+      "importance": "normal",
+      "locale": "en-us",
+      "webUrl": "https://teams.microsoft.com/l/message/19%3A4a95/1766400000000",
+      "channelIdentity": {
+        "teamId": "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b",
+        "channelId": "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+      },
+      "policyViolation": null,
+      "eventDetail": null,
+      "from": {
+        "application": null,
+        "device": null,
+        "user": {
+          "id": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+          "displayName": "Alex Wilber",
+          "userIdentityType": "aadUser"
+        }
+      },
+      "body": {
+        "contentType": "html",
+        "content": "<p>New prices are in the folder</p>"
+      },
+      "attachments": [],
+      "mentions": [],
+      "reactions": [],
+      "replies": []
+    }
+  ]
+}
