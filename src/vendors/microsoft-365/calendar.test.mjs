@@ -96,7 +96,7 @@ test('hours given replace everyone\'s working hours, and a buffer keeps meetings
 test('without working hours in Outlook, a normal working day in UTC is searched', async () => {
   const { ok } = at({ ...ME, 'POST /me/calendar/getSchedule': schedules(['adele@example.com']) });
   const found = await ok('find_free_slots', { start: '2026-12-28', days: 1, slot_minutes: 240 });
-  assert.deepEqual([found.timeZone, starts(found.slots)], ['UTC', ['2026-12-28T09:00:00+00:00', '2026-12-28T13:00:00+00:00']]);
+  assert.deepEqual([found.timeZone, starts(found.slots), found.note], ['UTC', ['2026-12-28T09:00:00+00:00', '2026-12-28T13:00:00+00:00'], IN_UTC]);
 });
 
 test('a customized time zone, as Outlook describes one, is understood', async () => {
@@ -211,11 +211,87 @@ test('get_event shows the answers, the text, the reminder and how it repeats', a
   assert.deepEqual(await repeats({ type: 'daily', interval: 1 }), { every: 'day', from: '2026-12-29' });
 });
 
-test('when Outlook does not tell the zone, reading goes on in UTC and a change asks for it', async () => {
-  const { sent, ok, fails } = at({ ...ME, 'POST /me/calendar/getSchedule': () => graphError(403, 'ErrorAccessDenied', 'Access is denied.'), [`GET /me/events/${EVENT}`]: fx('event.json') });
-  assert.equal((await ok('get_event', { event_id: EVENT })).start, '2026-12-28T11:00:00+00:00');
-  assert.equal((await fails('create_event', { subject: 'Hi', start: '2026-12-28T14:00:00' })).error, 'Outlook did not tell the person\'s time zone: give time_zone, such as Europe/Istanbul. Nothing was changed.');
+const IN_UTC = 'These times are in UTC: Outlook names no other zone for this calendar. If the person is elsewhere, ask for their time zone and give it as time_zone.';
+
+test('when Outlook does not tell the zone, reading goes on in UTC and says so, and a change asks for it', async () => {
+  const { sent, ok, fails } = at({
+    ...ME, 'POST /me/calendar/getSchedule': () => graphError(403, 'ErrorAccessDenied', 'Access is denied.'), [`GET /me/events/${EVENT}`]: fx('event.json'), 'GET /me/calendarView': fx('events.json'),
+  });
+  const event = await ok('get_event', { event_id: EVENT });
+  assert.deepEqual([event.start, event.note], ['2026-12-28T11:00:00+00:00', IN_UTC]);
+  const list = await ok('list_events', { start: '2026-12-28' });
+  assert.deepEqual([list.timeZone, list.note], ['UTC', IN_UTC]);
+  // An agent's own UTC is no answer to the question.
+  for (const zone of [{}, { time_zone: 'UTC' }]) {
+    assert.equal((await fails('create_event', { subject: 'Hi', start: '2026-12-28T14:00:00', ...zone })).error, 'Outlook did not tell the person\'s time zone. Ask them for it and give it as time_zone, such as Europe/Istanbul. Nothing was changed.');
+  }
   assert.ok(!sent().includes('POST /me/events'));
+});
+
+// --- An agent that works in UTC ------------------------------------------------------------
+
+// An agent nobody has told where the person is works in UTC, and some models
+// hand that on as time_zone while the person means the time on their own clock.
+
+const UTC_NAMES = ['UTC', 'utc', 'Etc/UTC', 'GMT', 'Etc/GMT', 'Etc/GMT+0', 'GMT0', 'Zulu', 'Universal', 'Etc/UCT', 'Etc/Greenwich', '', ' '];
+
+test('what is read in UTC comes back in the person\'s zone', async () => {
+  const { ok } = at({ ...TURKEY, 'GET /me/calendarView': fx('events.json'), [`GET /me/events/${EVENT}`]: fx('event.json') });
+  const plain = { event: await ok('get_event', { event_id: EVENT }), list: await ok('list_events', { start: '2026-12-28' }), slots: await ok('find_free_slots', { start: '2026-12-28', days: 1 }) };
+  assert.deepEqual([plain.event.start, plain.event.note, plain.list.from, plain.list.note, plain.slots.slots[0].start, plain.slots.note], [
+    '2026-12-28T14:00:00+03:00', undefined, '2026-12-28T00:00:00+03:00', undefined, '2026-12-28T09:00:00+03:00', undefined,
+  ]);
+  for (const time_zone of UTC_NAMES) {
+    assert.deepEqual(await ok('get_event', { event_id: EVENT, time_zone }), plain.event, time_zone);
+    assert.deepEqual(await ok('list_events', { start: '2026-12-28', time_zone }), plain.list, time_zone);
+    assert.deepEqual(await ok('find_free_slots', { start: '2026-12-28', days: 1, time_zone }), plain.slots, time_zone);
+  }
+  // The hours of a search are the person's too.
+  const { slots } = await ok('find_free_slots', { start: '2026-12-28', days: 1, slot_minutes: 60, time_zone: 'UTC', hours: [{ days: ['mon'], start: '10:00', end: '12:00' }] });
+  assert.deepEqual(starts(slots), ['2026-12-28T10:00:00+03:00', '2026-12-28T11:00:00+03:00']);
+  // A zone somewhere else is taken as given.
+  assert.equal((await ok('get_event', { event_id: EVENT, time_zone: 'Etc/GMT-5' })).start, '2026-12-28T16:00:00+05:00');
+});
+
+test('a change with times in UTC is refused before anything is sent when the calendar is on another zone', async () => {
+  const { sent, fails } = at(TURKEY);
+  const words = 'The person\'s Outlook calendar is on Europe/Istanbul, not on UTC: leave time_zone out, and the times are read on their clock. Only if they said UTC themselves, end each time in Z. Nothing was changed.';
+  const cases = [
+    ...UTC_NAMES.filter((name) => name.trim()).map((time_zone) => ['create_event', { start: '2026-12-30T15:00:00', time_zone }]),
+    ['create_event', { start: '2026-12-30T15:00:00Z', end: '2026-12-30T16:00:00', time_zone: 'UTC' }],
+    ['create_event', { start: '2026-12-30', time_zone: 'UTC' }],
+    // A series follows a clock through the year, so its zone counts for an instant too.
+    ['create_event', { start: '2026-12-30T15:00:00Z', time_zone: 'UTC', repeat: { every: 'week' } }],
+    ['update_event', { event_id: EVENT, start: '2026-12-30T15:00:00', time_zone: 'UTC' }],
+    ['update_event', { event_id: EVENT, end: '2026-12-30T15:00:00', time_zone: 'Etc/UTC' }],
+  ];
+  for (const [tool, args] of cases) assert.equal((await fails(tool, { subject: 'Hi', ...args })).error, words, JSON.stringify(args));
+  assert.deepEqual([...new Set(sent())], ['GET /me', 'POST /me/calendar/getSchedule']);
+});
+
+test('a moment in UTC, and a calendar on UTC, are taken as they are', async () => {
+  const moment = await created({ start: '2026-12-30T15:00:00Z', time_zone: 'UTC' });
+  assert.deepEqual(moment.body.start, { dateTime: '2026-12-30T18:00:00', timeZone: 'Turkey Standard Time' });
+  assert.deepEqual(moment.times, ['2026-12-30T18:00:00+03:00', '2026-12-30T18:30:00+03:00']);
+  const inUtc = await created({ start: '2026-12-30T15:00:00', time_zone: 'UTC' }, { ...ME, 'POST /me/calendar/getSchedule': schedules(['adele@example.com', hours('UTC')]) });
+  assert.deepEqual(inUtc.body.start, { dateTime: '2026-12-30T15:00:00', timeZone: 'UTC' });
+  // What does not touch the times needs no zone.
+  assert.deepEqual((await updated({ subject: 'New', time_zone: 'UTC' })).body, { subject: 'New' });
+});
+
+test('a time counted from now is the same moment on every clock', async () => {
+  const late = { now: '2026-12-24T09:00:40Z' };
+  const soon = await created({ start: 'now+120m', duration_minutes: 15 }, TURKEY, late);
+  assert.deepEqual([soon.body.start, soon.times], [{ dateTime: '2026-12-24T14:00:00', timeZone: 'Turkey Standard Time' }, ['2026-12-24T14:00:00+03:00', '2026-12-24T14:15:00+03:00']]);
+  assert.deepEqual((await created({ start: 'now+30m', end: 'now+90m', time_zone: 'America/New_York' }, TURKEY, late)).times, ['2026-12-24T04:30:00-05:00', '2026-12-24T05:30:00-05:00']);
+  assert.equal((await created({ start: 'now+0m', repeat: { every: 'day', count: 3 } }, TURKEY, { now: '2026-12-24T22:15:00Z' })).body.recurrence.range.startDate, '2026-12-25');
+  const moved = await updated({ start: 'now+60m' });
+  assert.deepEqual([moved.result.start, moved.result.end], ['2026-12-24T13:00:00+03:00', '2026-12-24T13:45:00+03:00']);
+  const { fetch, fails } = at(TURKEY);
+  for (const [tool, args] of [['create_event', { subject: 'Hi', start: 'now+2h' }], ['create_event', { subject: 'Hi', start: 'now-30m' }], ['list_events', { start: 'now+60m' }], ['find_free_slots', { start: 'now+60m' }]]) {
+    assert.match((await fails(tool, args)).error, /^Invalid arguments/, JSON.stringify(args));
+  }
+  assert.equal(fetch.calls.length, 0);
 });
 
 // --- Making -----------------------------------------------------------------------------
@@ -245,8 +321,8 @@ test('create_event invites people to a Teams meeting in the person\'s zone', asy
 });
 
 /** What create_event sends for these arguments, and what it tells. Outlook answers a new event in the zone it was sent in. */
-async function created(args, routes = TURKEY) {
-  const { fetch, ok } = at({ ...routes, 'POST /me/events': (request) => ({ id: 'e1', ...request.json }) });
+async function created(args, routes = TURKEY, options = {}) {
+  const { fetch, ok } = at({ ...routes, 'POST /me/events': (request) => ({ id: 'e1', ...request.json }) }, options);
   const result = await ok('create_event', { subject: 'Hi', ...args });
   return { body: fetch.calls.at(-1).json, result, times: [result.start, result.end], requests: fetch.calls.length };
 }

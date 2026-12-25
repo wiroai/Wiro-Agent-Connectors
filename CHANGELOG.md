@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `microsoft-365`: the calendar tools no longer take an agent's own UTC for the person's time. An agent nobody told where the person is works in UTC, and it passed that on as `time_zone`: "a meeting at 15:00" was made at 15:00 UTC, which is 18:00 in Istanbul, and a meeting at 10:00 there was told as 07:00.
+  - `time_zone` is for a place or a zone the person names. Its text and those of `start` say so, in words tried with several models.
+  - `list_events`, `get_event` and `find_free_slots` take UTC, by any of its names, as no zone given, and answer in the zone of the Outlook calendar.
+  - `create_event` and `update_event` refuse times without an offset in UTC, before anything is sent, when the calendar is on another zone. A time in UTC is written with a `Z`.
+  - When Outlook knows no zone for the calendar, a result says that its times are in UTC, and a refused change says to ask the person.
+  - `create_event` and `update_event` take a start or an end counted from now, such as `now+120m`.
+
 ## 0.4.0 (2026-12-25)
 
 - `microsoft-365`, the new connector for one person's Microsoft 365 work or school account, is out of its prereleases. What it does stands under 0.4.0-rc.1 below, and what the first real account changed under 0.4.0-rc.2 and here.
