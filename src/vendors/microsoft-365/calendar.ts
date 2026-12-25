@@ -61,7 +61,18 @@ const EVENT_ID: Schema = {
   pattern: ID,
   description: 'The event id, from list_events. Of a repeating event, it is one date; its seriesMasterId is the whole series.',
 };
-const TIME_ZONE: Schema = { type: 'string', maxLength: 64, description: 'An IANA time zone such as Europe/Istanbul. Default: the one of the person\'s Outlook calendar.' };
+const TIME_ZONE: Schema = {
+  type: 'string',
+  maxLength: 64,
+  description:
+    'Only when the person names another place or zone: its IANA name, such as America/New_York. Otherwise leave it out and never give UTC: Outlook '
+    + 'knows the zone of the person\'s calendar. If they say UTC themselves, write the time with a Z (2026-12-28T14:00:00Z).',
+};
+/** A time of an event as timeOf reads it: also one counted from now. */
+const EVENT_TIME = `^now\\+\\d{1,5}m$|${TIME_PATTERN}`;
+/** Measured with several models, large and small: these words keep an agent's own UTC out of the times it writes. Measure again before changing them. */
+const EVENT_START = 'on the person\'s own clock: 2026-12-28T14:00:00. With an offset, 2026-12-28T14:00:00+03:00 or 2026-12-28T14:00:00Z, only when they '
+  + 'name one. A date makes an all-day event. For a time counted from now, such as "in two hours": now+120m.';
 const PEOPLE: Schema = {
   type: 'array',
   items: { type: 'string', minLength: 3, maxLength: 320, pattern: '^[^\\r\\n]*@[^\\r\\n]*$' },
@@ -105,12 +116,28 @@ const REPEAT: Schema = {
   description: 'Make a series, e.g. {"every": "week", "days": ["mon", "wed"], "until": "2027-03-31"}. Without until and count it has no end.',
 };
 
-function checkedZone(zone: string): string {
+/** UTC, by any of its names. */
+const UTC_NAME = /^(etc\/)?(utc|uct|gmt|zulu|universal|greenwich)([+-]?0)?$/i;
+
+/**
+ * The time zone given, or undefined when that is to be the calendar's own. UTC
+ * counts as not given: an agent nobody told where the person is works in UTC
+ * and hands that on, while the person means the time on their own clock.
+ */
+function givenZone(zone: string | undefined): string | undefined {
+  if (!zone?.trim() || UTC_NAME.test(zone)) return undefined;
   if (!isTimeZone(zone)) throw new ToolFailure(`"${truncate(zone, 64)}" is not an IANA time zone such as Europe/Istanbul or America/New_York. Nothing was sent.`);
   return zone;
 }
 
+/**
+ * A date, a time of day or an instant. now+120m, which only the times of an
+ * event may be, is an instant too: an agent nobody told where the person is
+ * works "in two hours" out on its own clock, which is not theirs.
+ */
 function timeOf(value: string, field: string): ParsedTime {
+  const minutes = /^now\+(\d+)m$/.exec(value)?.[1];
+  if (minutes !== undefined) return { kind: 'instant', ms: (Math.floor(Date.now() / MINUTE_MS) + Number(minutes)) * MINUTE_MS, text: value };
   const parsed = parseTime(value);
   if (!parsed) throw new ToolFailure(`${field} is not a date or a time such as 2026-12-28 or 2026-12-28T09:00:00. Nothing was sent.`);
   return parsed;
@@ -190,10 +217,13 @@ async function ownAddress(h: ToolHelpers): Promise<string> {
 /**
  * The time zone of a call: the one given, or the one of the person's working
  * hours in Outlook. When Outlook does not tell it, results are in UTC, and a
- * change that depends on it (`needed`) is refused.
+ * change that depends on it (`needed`) is refused. So is a change with times in
+ * UTC for a calendar that is on another zone: it would be hours off, and the
+ * invitations are out by then.
  */
-async function zoneFor(h: ToolHelpers, given: string | undefined, needed: boolean): Promise<string> {
-  if (given !== undefined) return checkedZone(given);
+async function zoneFor(h: ToolHelpers, asked: string | undefined, needed: boolean): Promise<string> {
+  const given = givenZone(asked);
+  if (given !== undefined) return given;
   let zone: string | undefined;
   try {
     const now = Date.now();
@@ -201,8 +231,18 @@ async function zoneFor(h: ToolHelpers, given: string | undefined, needed: boolea
   } catch (error) {
     if (!(error instanceof ToolFailure)) throw error;
   }
-  if (!zone && needed) throw new ToolFailure('Outlook did not tell the person\'s time zone: give time_zone, such as Europe/Istanbul. Nothing was changed.');
+  if (needed && !zone) {
+    throw new ToolFailure('Outlook did not tell the person\'s time zone. Ask them for it and give it as time_zone, such as Europe/Istanbul. Nothing was changed.');
+  }
+  if (needed && asked?.trim() && !UTC_NAME.test(zone as string)) {
+    throw new ToolFailure(`The person's Outlook calendar is on ${zone}, not on UTC: leave time_zone out, and the times are read on their clock. Only if they said UTC themselves, end each time in Z. Nothing was changed.`);
+  }
   return zone ?? 'UTC';
+}
+
+/** What a result in UTC says about it: Outlook tells no zone for a mailbox its owner has never set one in. */
+function utcNote(zone: string): string | undefined {
+  return UTC_NAME.test(zone) ? 'These times are in UTC: Outlook names no other zone for this calendar. If the person is elsewhere, ask for their time zone and give it as time_zone.' : undefined;
 }
 
 function hoursText(hours: Hours): string {
@@ -474,7 +514,7 @@ export const calendarTools: ToolDefinition[] = [
     }, h) {
       requirePart(h, 'calendar');
       const state = h.cursor(args.cursor);
-      const given = args.time_zone === undefined ? undefined : checkedZone(args.time_zone);
+      const given = givenZone(args.time_zone);
       const now = Date.now();
       const start = args.start !== undefined ? timeOf(args.start, 'start') : undefined;
       const end = args.end !== undefined ? timeOf(args.end, 'end') : undefined;
@@ -537,7 +577,10 @@ export const calendarTools: ToolDefinition[] = [
         }),
         slots: shown(found.slots),
         nextCursor: found.next !== undefined ? h.makeCursor({ s: found.next, e: to }) : undefined,
-        note: schedules.some((one) => one.error) ? 'The slots do not count the people with an error above: their calendars could not be read.' : undefined,
+        note: [
+          schedules.some((one) => one.error) ? 'The slots do not count the people with an error above: their calendars could not be read.' : undefined,
+          utcNote(zone),
+        ].filter(Boolean).join(' ') || undefined,
       });
     },
   },
@@ -547,8 +590,8 @@ export const calendarTools: ToolDefinition[] = [
     title: 'List Outlook calendar events',
     description:
       'Lists the events of the person\'s calendar from start (default now) on, in time order, each date of a repeating event by itself: id, subject, '
-      + 'times, place, organizer, attendees, the person\'s answer and the Teams link. query keeps the events whose subject, place or people match, '
-      + 'to find a meeting. Pass nextCursor back as cursor for more; it keeps the range and the query.',
+      + 'times on the person\'s own clock, place, organizer, attendees, the person\'s answer and the Teams link. query keeps the events whose subject, '
+      + 'place or people match, to find a meeting. Pass nextCursor back as cursor for more; it keeps the range and the query.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -587,7 +630,7 @@ export const calendarTools: ToolDefinition[] = [
         state,
         keep: { z: zone, a: from, b: to, n: max, ...(words !== undefined ? { w: words } : {}) },
         key: 'events',
-        extra: { timeZone: zone, from: formatInZone(from, zone), to: formatInZone(to, zone) },
+        extra: compact({ timeZone: zone, from: formatInZone(from, zone), to: formatInZone(to, zone), note: utcNote(zone) }),
         max,
         pages: 3,
         row: (event) => {
@@ -612,7 +655,7 @@ export const calendarTools: ToolDefinition[] = [
     async run(args: { event_id: string; time_zone?: string }, h) {
       requirePart(h, 'calendar');
       const zone = await zoneFor(h, args.time_zone, false);
-      return trimWholeEvent(await readEvent(h, args.event_id), zone);
+      return compact({ ...trimWholeEvent(await readEvent(h, args.event_id), zone), note: utcNote(zone) });
     },
   },
   {
@@ -622,14 +665,14 @@ export const calendarTools: ToolDefinition[] = [
     title: 'Create an Outlook calendar event',
     description:
       'Creates an event in the person\'s calendar: a meeting whose attendees get an invitation at once, or an entry without anyone. Times without an '
-      + 'offset are in time_zone; dates make an all-day event. online_meeting adds a Teams link, repeat makes a series. find_free_slots finds a '
-      + 'time that suits everyone first. Returns the event with its id and Teams link.',
+      + 'offset are on the person\'s own clock; dates make an all-day event. online_meeting adds a Teams link, repeat makes a series. find_free_slots '
+      + 'finds a time that suits everyone first. Returns the event with its id and Teams link.',
     inputSchema: {
       type: 'object',
       properties: {
         subject: { type: 'string', minLength: 1, maxLength: 255, description: 'The title.' },
-        start: { type: 'string', pattern: TIME_PATTERN, description: 'When it starts: 2026-12-28T14:00:00, 2026-12-28T14:00:00+03:00, or a date for an all-day event.' },
-        end: { type: 'string', pattern: TIME_PATTERN, description: 'When it ends, in the same form. Of an all-day event, the last day, itself included (default: the day of start).' },
+        start: { type: 'string', pattern: EVENT_TIME, description: `When it starts, ${EVENT_START}` },
+        end: { type: 'string', pattern: EVENT_TIME, description: 'When it ends, in the same form. Of an all-day event, the last day, itself included (default: the day of start).' },
         duration_minutes: DURATION,
         time_zone: TIME_ZONE,
         attendees: { ...PEOPLE, description: 'Who is invited, as "name@example.com" or "Name <name@example.com>".' },
@@ -681,8 +724,8 @@ export const calendarTools: ToolDefinition[] = [
       properties: {
         event_id: EVENT_ID,
         subject: { type: 'string', minLength: 1, maxLength: 255, description: 'The new title.' },
-        start: { type: 'string', pattern: TIME_PATTERN, description: 'The new start: 2026-12-28T14:00:00, 2026-12-28T14:00:00+03:00, or a date for an all-day event.' },
-        end: { type: 'string', pattern: TIME_PATTERN, description: 'The new end, in the same form (of an all-day event, its last day). Default: the length stays.' },
+        start: { type: 'string', pattern: EVENT_TIME, description: `The new start, ${EVENT_START}` },
+        end: { type: 'string', pattern: EVENT_TIME, description: 'The new end, in the same form (of an all-day event, its last day). Default: the length stays.' },
         duration_minutes: { ...DURATION, description: 'The new length in minutes, instead of end.' },
         time_zone: TIME_ZONE,
         add_attendees: { ...PEOPLE, description: 'Who to invite as well.' },
