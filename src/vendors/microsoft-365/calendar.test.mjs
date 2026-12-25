@@ -368,6 +368,16 @@ test('a Teams link that is still being made is said to be on its way', async () 
   assert.equal(result.note, 'The Teams link is not ready yet: get_event shows it in a moment.');
 });
 
+test('a Teams meeting that Outlook does not make is said to be missing', async () => {
+  // What a mailbox without Teams meetings answers: no error, and an event without one.
+  const saved = { ...fx('event.json'), isOnlineMeeting: false, onlineMeetingProvider: 'unknown', onlineMeeting: null, onlineMeetingUrl: null };
+  const { ok } = at({ ...TURKEY, 'POST /me/events': saved, 'GET /me/events/e1': saved, 'PATCH /me/events/e1': saved });
+  const none = /Outlook saved the event without a Teams meeting: Teams is off for this account, or still being set up\.$/;
+  assert.match((await ok('create_event', { subject: 'Plan', start: '2026-12-28T14:00:00', online_meeting: true })).note, none);
+  assert.match((await ok('update_event', { event_id: 'e1', online_meeting: true })).note, none);
+  assert.doesNotMatch(String((await ok('create_event', { subject: 'Plan', start: '2026-12-28T14:00:00' })).note), /Teams/);
+});
+
 test('delete_event cancels the person\'s own meeting, with words or without, and only leaves someone else\'s', async () => {
   const run = async (args, event) => {
     const { fetch, sent, ok } = at({ 'GET /me/events/e1': event, 'DELETE /me/events/e1': () => new Response(null, { status: 204 }), 'POST /me/events/e1/cancel': () => new Response(null, { status: 202 }) });

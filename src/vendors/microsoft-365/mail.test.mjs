@@ -9,6 +9,9 @@ const FIRST = 'AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AAA=';
 const SECOND = 'AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AAB=';
 const IMMUTABLE = 'IdType="ImmutableId"';
 
+/** What Outlook answers when it is asked for the lasting ids of a search's messages. */
+const LASTING = { 'POST /me/translateExchangeIds': (request) => ({ value: request.json.inputIds.map((sourceId) => ({ sourceId, targetId: `lasting-${sourceId}` })) }) };
+
 /** A message as a list gives it. */
 function row(id, receivedDateTime, more = {}) {
   return { id, conversationId: 'c1', subject: `Mail ${id}`, receivedDateTime, isRead: false, isDraft: false, hasAttachments: false, importance: 'normal', from: { emailAddress: { name: 'Alex Wilber', address: 'alex@example.com' } }, toRecipients: [], bodyPreview: '', ...more };
@@ -65,8 +68,32 @@ test('a search goes as one quoted clause', async () => {
   assert.deepEqual([query.$filter, query.$orderby, query.$top], [undefined, undefined, '20'], 'Outlook takes neither with a search');
 });
 
+test('a search gives the ids a list gives, which Outlook has to be asked for', async () => {
+  const value = [row('m1', '2026-12-24T08:00:00Z'), row('m2', '2026-12-23T08:00:00Z')];
+  const next = 'https://graph.microsoft.com/v1.0/me/messages?$search=x&$skiptoken=next';
+  const { fetch, sent, ok } = setup({ 'GET /me/messages': (request) => ({ value, ...(request.query.$skiptoken ? {} : { '@odata.nextLink': next }) }), ...LASTING });
+  const found = await ok('list_mail_messages', { query: 'offer', max_results: 2 });
+  assert.deepEqual(fetch.calls[1].json, { inputIds: ['m1', 'm2'], sourceIdType: 'restId', targetIdType: 'restImmutableEntryId' });
+  const more = await ok('list_mail_messages', { cursor: found.nextCursor });
+  for (const page of [found, more]) assert.deepEqual(page.messages.map((message) => message.id), ['lasting-m1', 'lasting-m2']);
+  assert.equal(sent().length, 4);
+
+  // A list has them already, and a page without a message has none.
+  const list = setup({ 'GET /me/messages': (request) => ({ value: request.query.$search ? [] : value }) });
+  assert.equal((await list.ok('list_mail_messages', {})).messages[0].id, 'm1');
+  await list.ok('list_mail_messages', { query: 'nothing' });
+  assert.deepEqual(list.sent(), ['GET /me/messages', 'GET /me/messages']);
+
+  // The ids a search gives work too, until the message moves: a page is not lost for want of better ones.
+  for (const answer of [() => graphError(500, 'InternalServerError', 'x'), { value: [{ sourceId: 'm1', targetId: 'lasting-m1' }, { sourceId: 'm2', errorDetails: { code: 'x' } }] }]) {
+    const { messages } = await setup({ 'GET /me/messages': { value }, 'POST /me/translateExchangeIds': answer }).ok('list_mail_messages', { query: 'offer' });
+    assert.deepEqual(messages.map((message) => message.id), typeof answer === 'function' ? ['m1', 'm2'] : ['lasting-m1', 'm2']);
+  }
+});
+
 test('what else is asked of a search is checked on what it finds', async () => {
-  const { fetch, ok } = setup({
+  const { fetch, sent, ok } = setup({
+    ...LASTING,
     'GET /me/messages': {
       value: [
         row('m1', '2026-12-24T08:00:00Z'),
@@ -81,15 +108,15 @@ test('what else is asked of a search is checked on what it finds', async () => {
   });
   const args = { query: 'offer', unread_only: true, conversation_id: 'c1', received_after: '2026-12-10', received_before: '2026-12-24T08:00:00Z' };
   const found = await ok('list_mail_messages', args);
-  assert.deepEqual(found.messages.map((message) => message.id), ['m4', 'm5']);
+  assert.deepEqual(found.messages.map((message) => message.id), ['lasting-m4', 'lasting-m5']);
   assert.equal(fetch.calls[0].query.$top, '100');
   assert.equal(found.nextCursor, undefined, 'the page ends with a message from before received_after: nothing older can match');
-  assert.equal(fetch.calls.length, 1);
+  assert.deepEqual(sent(), ['GET /me/messages', 'POST /me/translateExchangeIds']);
 
   // One at a time: the cursor goes on where the result stopped, and keeps the filters.
   const one = await ok('list_mail_messages', { ...args, max_results: 1 });
   const two = await ok('list_mail_messages', { cursor: one.nextCursor });
-  assert.deepEqual([one, two].map((page) => page.messages.map((message) => message.id)), [['m4'], ['m5']]);
+  assert.deepEqual([one, two].map((page) => page.messages.map((message) => message.id)), [['lasting-m4'], ['lasting-m5']]);
   assert.equal(two.nextCursor, undefined);
 });
 
@@ -98,11 +125,11 @@ test('a search with few matches reads on for three pages at most', async () => {
     value: [row(`m${number}`, '2026-12-24T08:00:00Z', { isRead: number !== 5 })],
     '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/messages?$search=x&$skiptoken=${number + 1}`,
   });
-  const { fetch, ok } = setup({ 'GET /me/messages': (request) => page(Number(request.query.$skiptoken ?? 1)) });
+  const { fetch, ok } = setup({ 'GET /me/messages': (request) => page(Number(request.query.$skiptoken ?? 1)), ...LASTING });
   const first = await ok('list_mail_messages', { query: 'x', unread_only: true });
   assert.deepEqual([first.messages, fetch.calls.length], [[], 3]);
   const second = await ok('list_mail_messages', { cursor: first.nextCursor });
-  assert.deepEqual(second.messages.map((message) => message.id), ['m5']);
+  assert.deepEqual(second.messages.map((message) => message.id), ['lasting-m5']);
   assert.equal(fetch.calls[3].query.$skiptoken, '4');
 });
 
@@ -170,10 +197,15 @@ test('HTML that still comes is made readable, or kept when it is asked for', asy
   const kept = await ok('get_mail_message', { message_id: 'm1', body_format: 'html' });
   assert.deepEqual([kept.body, kept.bodyType], [html, 'html']);
   assert.equal(fetch.calls[1].headers.prefer, `${IMMUTABLE}, outlook.body-content-type="html"`);
+
+  // HTML breaks its own lines wherever it likes: they are spaces, but in a <pre>.
+  const wrapped = '<div>\r\n<p>One line, written\r\nover two</p>\r\n<p>Two<br>\r\nThree</p>\r\n<pre>a\n b</pre>\n<p>c\nd</p></div>';
+  const { body } = await setup({ 'GET /me/messages/m1': { id: 'm1', body: { contentType: 'html', content: wrapped } } }).ok('get_mail_message', { message_id: 'm1' });
+  assert.equal(body, 'One line, written over two\nTwo\nThree\na\nb\nc d');
 });
 
 test('HTML that never closes its tags is made readable in time that grows with its length only', async () => {
-  for (const [unit, starts] of [['<', 'Start <<<'], ['<!--', 'Start'], ['<a x', 'Start'], ['<script>', 'Start'], ['<img alt="x', 'Start'], ['<a href="https://example.com/x">x', 'Start xxx'], ['x &amp; \n ', 'Start x &\nx &\n']]) {
+  for (const [unit, starts] of [['<', 'Start <<<'], ['<!--', 'Start'], ['<a x', 'Start'], ['<script>', 'Start'], ['<img alt="x', 'Start'], ['<a href="https://example.com/x">x', 'Start xxx'], ['x &amp; \n ', 'Start x & x & x'], ['<pre>x \n', 'Start x\nx\n']]) {
     const content = `Start ${unit.repeat(Math.ceil(1_000_000 / unit.length))}`.slice(0, 1_000_000);
     const { ok } = setup({ 'GET /me/messages/m1': { id: 'm1', body: { contentType: 'html', content } } });
     const started = performance.now();

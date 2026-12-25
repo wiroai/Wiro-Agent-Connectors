@@ -2,7 +2,8 @@ import { ToolFailure } from '../../core/index.js';
 
 // Text in and out of Outlook and Teams: HTML made readable, plain text made
 // HTML, and mail addresses. The HTML reader is a copy of the Gmail
-// connector's, with Teams' own elements (emoji, pictures) added.
+// connector's, with Teams' own elements (emoji, pictures) added and the line
+// breaks of the HTML itself read as the spaces they are.
 
 const ENTITIES: Record<string, string> = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—', hellip: '…',
@@ -76,14 +77,17 @@ export function htmlToText(html: string): string {
   const source = html.length > MAX_HTML_CHARS ? html.slice(0, MAX_HTML_CHARS) : html;
   const pieces: string[] = [];
   let link: { href: string; at: number } | undefined;
+  /** Whether a <pre> is open: only there is a line break of the HTML one of the text (Teams writes one after each <br>). */
+  let pre = false;
+  const between = (from: number, to?: number): string => (pre ? source.slice(from, to) : source.slice(from, to).replace(/[\t\n\r ]+/g, ' '));
   let index = 0;
   while (index < source.length) {
     const open = source.indexOf('<', index);
     if (open === -1) {
-      pieces.push(source.slice(index));
+      pieces.push(between(index));
       break;
     }
-    if (open > index) pieces.push(source.slice(index, open));
+    if (open > index) pieces.push(between(index, open));
     const next = source.charCodeAt(open + 1);
     // As in browsers, a "<" before anything but a letter, "/", "!" or "?" is text.
     if (!isLetter(next) && next !== 0x2f && next !== 0x21 && next !== 0x3f) {
@@ -103,6 +107,7 @@ export function htmlToText(html: string): string {
     const closing = next === 0x2f;
     const name = tagName(source, closing ? open + 2 : open + 1, close);
     if (!name) continue;
+    if (name === 'pre') pre = !closing;
     if (closing) {
       if (name === 'a' && link) {
         const words = pieces.slice(link.at).join('').trim();

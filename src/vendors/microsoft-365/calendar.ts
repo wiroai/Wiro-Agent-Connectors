@@ -431,7 +431,11 @@ function daysLater(ms: number, days: number, zone: string): number {
 /** What a changed or new event looks like, and what Outlook does about it. */
 function changed(event: any, zone: string, told: string | undefined, online: boolean): Record<string, unknown> {
   const joinUrl = event?.onlineMeeting?.joinUrl ?? event?.onlineMeetingUrl;
-  const notes = [told, online && !joinUrl ? 'The Teams link is not ready yet: get_event shows it in a moment.' : undefined].filter(Boolean);
+  const noLink = event?.isOnlineMeeting === false
+    // Outlook saves the event all the same, and says so only here.
+    ? 'Outlook saved the event without a Teams meeting: Teams is off for this account, or still being set up.'
+    : 'The Teams link is not ready yet: get_event shows it in a moment.';
+  const notes = [told, online && !joinUrl ? noLink : undefined].filter(Boolean);
   const { body: _body, ...shown } = trimWholeEvent(event, zone);
   return { ...shown, ...(notes.length ? { note: notes.join(' ') } : {}) };
 }
