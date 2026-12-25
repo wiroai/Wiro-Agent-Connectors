@@ -157,6 +157,32 @@ test('send_chat_message sends the text as people wrote it, once', async () => {
   assert.deepEqual(fetch.calls[0].json, { body: { contentType: 'html', content: 'Hi all,<br>the plan: <a href="https://example.com/a?b=1&amp;c=2">https://example.com/a?b=1&amp;c=2</a>, &lt;3' } });
 });
 
+test('the chat tools take the id of a chat, never of a channel', async () => {
+  const old = '19:09fc54a3141a45d0bc769cf506d2e079@thread.skype';
+  const notAChat = () => graphError(400, 'BadRequest', 'Call made for a thread which is not a ChatThread.');
+  const calls = (id) => [['list_chat_messages', { chat_id: id }], ['send_chat_message', { chat_id: id, text: 'Hello' }]];
+
+  // Graph would answer both, and post in the channel, for a token the company has approved for channels.
+  for (const [parts, way] of [[{ teams: 'all' }, 'list_channel_messages and send_channel_message take it, with the team_id of its team'], [{ teams: 'chats' }, 'connect again with chats and channels to read and write in it']]) {
+    const { fails, sent } = setup({ [`GET /chats/${old}`]: notAChat }, { parts });
+    for (const [tool, args] of [...calls(CHANNEL), ...calls(CHANNEL.replace('tacv2', 'TacV2'))]) {
+      assert.equal((await fails(tool, args)).error, `This is the id of a Teams channel, not of a chat: ${way}. Nothing was sent to Microsoft 365.`);
+    }
+    assert.deepEqual(sent(), []);
+    for (const [tool, args] of calls(old)) {
+      assert.ok((await fails(tool, args)).error.startsWith(`This is the id of a Teams channel, not of a chat: ${way} (HTTP 400)`));
+    }
+    assert.deepEqual(sent(), [`GET /chats/${old}`, `GET /chats/${old}`], 'Teams is asked which of the two an old id is, and nothing else');
+  }
+
+  // A group chat from Teams' first years has such an id too.
+  const chat = setup({ [`GET /chats/${old}`]: { id: old }, [`GET /chats/${old}/messages`]: { value: [] }, [`POST /chats/${old}/messages`]: () => jsonResponse(201, { id: '1766600000003' }) }, { parts: { teams: 'chats' } });
+  const [[list, one], [send, message]] = calls(old);
+  assert.deepEqual([await chat.ok(list, one), (await chat.ok(send, message)).sent], [{ messages: [] }, true]);
+  assert.deepEqual(chat.sent(), [`GET /chats/${old}`, `GET /chats/${old}/messages`, `GET /chats/${old}`, `POST /chats/${old}/messages`]);
+  assert.deepEqual(chat.fetch.calls[0].query, { $select: 'id' });
+});
+
 test('list_channels lists the teams, then the channels of one', async () => {
   const { fetch, ok } = setup({ 'GET /me/joinedTeams': fx('teams.json'), [`GET /teams/${TEAM}/channels`]: fx('channels.json') });
   assert.deepEqual(await ok('list_channels'), {

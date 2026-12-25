@@ -25,6 +25,27 @@ const CHANNEL_ID: Schema = { type: 'string', pattern: THREAD, description: 'The 
 const TEXT: Schema = { type: 'string', minLength: 1, maxLength: 20_000, pattern: '\\S', description: 'The message as plain text; line breaks are kept and links work.' };
 const CURSOR: Schema = { type: 'string', description: 'nextCursor from the previous result.' };
 
+/** A channel's id as Teams makes it. */
+const CHANNEL_THREAD = /@thread\.tacv2$/i;
+/** An id from Teams' first years: a channel's, or a group chat's. */
+const OLD_THREAD = /@thread\.skype$/i;
+
+/**
+ * The messages of a chat. Microsoft takes a channel's id here too, even to
+ * post in the channel, but a channel is not a chat: a connection may leave the
+ * channels out, and the channel tools have permissions of their own.
+ */
+async function chatMessages(h: ToolHelpers, id: string): Promise<string> {
+  const isChannel = 'This is the id of a Teams channel, not of a chat: '
+    + (requirePart(h, 'teams') === 'all'
+      ? 'list_channel_messages and send_channel_message take it, with the team_id of its team'
+      : 'connect again with chats and channels to read and write in it');
+  if (CHANNEL_THREAD.test(id)) throw new ToolFailure(`${isChannel}. Nothing was sent to Microsoft 365.`);
+  // Only Teams knows which of the two an old id is: it answers 400 for a channel.
+  if (OLD_THREAD.test(id)) await graph(h, { path: `${graphPath('chats', id)}?${queryText({ $select: 'id' })}`, errors: { ...NO_CHAT, 400: isChannel } });
+  return graphPath('chats', id, 'messages');
+}
+
 /** The channels part, which chats alone do not cover. */
 function requireChannels(h: ToolHelpers): void {
   if (requirePart(h, 'teams') !== 'all') {
@@ -183,9 +204,8 @@ export const teamsTools: ToolDefinition[] = [
       additionalProperties: false,
     },
     async run(args: { chat_id: string; max_results: number; cursor?: string }, h) {
-      requirePart(h, 'teams');
       return listPage(h, {
-        path: graphPath('chats', args.chat_id, 'messages'),
+        path: await chatMessages(h, args.chat_id),
         // Teams' own order is by the last change, so a reaction would put an old message first.
         query: queryText({ $top: args.max_results, $orderby: 'createdDateTime desc' }),
         state: h.cursor(args.cursor),
@@ -266,10 +286,9 @@ export const teamsTools: ToolDefinition[] = [
       + 'Sent once; when the outcome is unclear, read the chat before sending again.',
     inputSchema: { type: 'object', properties: { chat_id: CHAT_ID, text: TEXT }, required: ['chat_id', 'text'], additionalProperties: false },
     async run(args: { chat_id: string; text: string }, h) {
-      requirePart(h, 'teams');
       const { data } = await graph(h, {
         method: 'POST',
-        path: graphPath('chats', args.chat_id, 'messages'),
+        path: await chatMessages(h, args.chat_id),
         json: { body: messageBody(args.text) },
         write: true,
         errors: NO_CHAT,
