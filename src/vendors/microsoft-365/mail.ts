@@ -88,6 +88,29 @@ function instant(value: string | undefined, field: string): number | undefined {
   return toInstant(parsed, 'UTC');
 }
 
+/**
+ * A page of a search with the ids that last. Outlook ignores LASTING_IDS in a search: the ids it gives there are others than the same messages have in a
+ * list, and stop working once a message moves. Where it does not translate them, the page keeps them.
+ */
+async function withLastingIds(h: ToolHelpers, page: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const messages = page['messages'] as Array<Record<string, unknown>>;
+  if (!messages.length) return page;
+  try {
+    const { data } = await graph(h, {
+      method: 'POST',
+      path: graphPath('me', 'translateExchangeIds'),
+      json: { inputIds: messages.map((message) => message['id']), sourceIdType: 'restId', targetIdType: 'restImmutableEntryId' },
+      // A question sent by POST: it changes nothing.
+      safe: true,
+    });
+    const lasting = new Map<unknown, unknown>((Array.isArray(data?.value) ? data.value : []).map((one: any) => [one?.sourceId, one?.targetId]));
+    return { ...page, messages: messages.map((message) => ({ ...message, id: lasting.get(message['id']) || message['id'] })) };
+  } catch (error) {
+    if (error instanceof ToolFailure) return page;
+    throw error;
+  }
+}
+
 function trimRow(message: any): Record<string, unknown> {
   const to: unknown[] = Array.isArray(message?.toRecipients) ? message.toRecipients : [];
   return compact({
@@ -344,6 +367,7 @@ export const mailTools: ToolDefinition[] = [
       const before = typeof checks.before === 'number' ? checks.before : undefined;
       const conversation = typeof checks.conversation === 'string' ? checks.conversation : undefined;
       const checked = checks.unread || after !== undefined || before !== undefined || conversation !== undefined;
+      const searched = state ? state['s'] === 1 : args.query !== undefined;
       let query: string;
       if (args.query !== undefined) {
         const search = `"${args.query.replace(/[\r\n]+/g, ' ').replace(/(["\\])/g, '\\$1')}"`;
@@ -364,7 +388,7 @@ export const mailTools: ToolDefinition[] = [
         });
       }
       const timeOf = (message: any): number => Date.parse(message?.receivedDateTime);
-      return listPage(h, {
+      const page = await listPage(h, {
         path: folder ? graphPath('me', 'mailFolders', folder, 'messages') : graphPath('me', 'messages'),
         query,
         state,
@@ -375,6 +399,7 @@ export const mailTools: ToolDefinition[] = [
           ...(before !== undefined ? { b: before } : {}),
           ...(conversation !== undefined ? { c: conversation } : {}),
           ...(typeof checks.max === 'number' ? { n: checks.max } : {}),
+          ...(searched ? { s: 1 } : {}),
         },
         headers: { prefer: LASTING_IDS },
         errors: folder ? { 404: 'Outlook found no such folder: use a well-known name such as inbox, or an id from list_mail_folders' } : {},
@@ -392,6 +417,7 @@ export const mailTools: ToolDefinition[] = [
         // Both lists come newest first, so nothing after an older message can match.
         last: (message) => after !== undefined && timeOf(message) < after,
       });
+      return searched ? withLastingIds(h, page) : page;
     },
   },
   {

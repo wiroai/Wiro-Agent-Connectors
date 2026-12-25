@@ -76,6 +76,12 @@ test('list_chat_messages reads what people wrote, and leaves Teams\' own notices
   assert.equal(fetch.calls[1].query.$skiptoken, '1.kv3xeqyzmmrjy3dhpbr3fxzxqwm3r');
 });
 
+test('a line of a Teams message is one line, though Teams writes a line break after each <br> too', async () => {
+  const written = { id: '1', createdDateTime: '2026-12-25T16:51:22.217Z', from: { user: { displayName: 'Adele Vance' } }, body: { contentType: 'html', content: 'One<br>\nTwo &lt;b&gt;<br>\n<br>\n<a href="https://example.com">https://example.com</a> link' } };
+  const { messages } = await setup({ [`GET ${MESSAGES}`]: { value: [written] } }).ok('list_chat_messages', { chat_id: CHAT });
+  assert.equal(messages[0].text, 'One\nTwo <b>\n\nhttps://example.com link');
+});
+
 test('search_messages finds messages in chats and channels, with where each is', async () => {
   const { fetch, ok } = setup({ 'POST /search/query': fx('message-search.json') });
   // No total: Microsoft counts only the messages on the page.

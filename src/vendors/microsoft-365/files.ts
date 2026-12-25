@@ -12,7 +12,10 @@ type Schema = ToolDefinition['inputSchema'];
 const PART = '[A-Za-z0-9!_-]{1,200}';
 const ITEM = `^(${PART}/${PART}|https://\\S{5,2000})$`;
 const ROW = 'id,name,size,webUrl,lastModifiedDateTime,lastModifiedBy,parentReference,file,folder,package,remoteItem';
-/** The address a file's bytes come from: Microsoft signs it for this one file and a short time, and it takes no sign-in. */
+/**
+ * The address a file's bytes come from: Microsoft signs it for this one file and a short time, and it takes no sign-in. Graph gives it with an
+ * item's whole answer only: named in $select it is left out without a word.
+ */
 const DOWNLOAD_URL = '@microsoft.graph.downloadUrl';
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 /** Files up to this size are read whole; larger ones in blocks, and only where their words are. */
@@ -93,11 +96,11 @@ function itemPath(reach: Reach, id: string, ...rest: string[]): string {
   return reach === 'own' ? graphPath('me', 'drive', 'items', item, ...rest) : graphPath('drives', drive, 'items', item, ...rest);
 }
 
-/** An item's details, after checking that the connection may reach it. */
-async function itemOf(h: ToolHelpers, reach: Reach, id: string, select: string): Promise<any> {
+/** An item's details, after checking that the connection may reach it: the fields of `select`, or all of them. */
+async function itemOf(h: ToolHelpers, reach: Reach, id: string, select?: string): Promise<any> {
   const link = id.startsWith('https://');
   const { data: item } = await graph(h, {
-    path: `${itemPath(reach, id)}?${queryText({ $select: select })}`,
+    path: select ? `${itemPath(reach, id)}?${queryText({ $select: select })}` : itemPath(reach, id),
     // A sharing link the person has not opened yet still opens, for this request alone.
     ...(link ? { headers: { prefer: 'redeemSharingLinkIfNecessary' } } : {}),
     errors: NO_ITEM,
@@ -114,7 +117,7 @@ async function itemOf(h: ToolHelpers, reach: Reach, id: string, select: string):
 
 /** A file's details with the address its bytes come from; a ToolFailure for a folder or a notebook. */
 async function fileOf(h: ToolHelpers, reach: Reach, id: string): Promise<{ details: Record<string, unknown>; name: string; mimeType?: string; size: number; url: string }> {
-  const item = await itemOf(h, reach, id, `${ROW},${DOWNLOAD_URL}`);
+  const item = await itemOf(h, reach, id);
   const details = trimItem(item);
   if (details['kind'] === 'folder') throw new ToolFailure('That is a folder: list what is in it with list_files.');
   if (details['kind'] !== 'file') throw new ToolFailure('That is no file that can be read here, but a notebook or something else: open it with its webUrl.');

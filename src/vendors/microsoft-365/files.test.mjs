@@ -15,10 +15,11 @@ const LINK = 'https://example.sharepoint.com/:x:/s/finance/EUs1?e=4%3aabc';
 const SHARED = `/shares/u!${Buffer.from(LINK).toString('base64url')}/driveItem`;
 const OWN = { files: 'own' };
 
-/** A file in the stand-in: its details, and its bytes at the address they come from. */
+/** A file in the stand-in: its details, and its bytes at the address they come from. Like Graph, it leaves that address out of an answer to $select. */
 function stored(name, bytes, { mimeType = 'application/octet-stream', size = bytes.length, answer } = {}) {
+  const item = { ...fx('drive-item.json'), name, size, file: { mimeType } };
   return {
-    [ITEM]: { ...fx('drive-item.json'), name, size, file: { mimeType } },
+    [ITEM]: (request) => (request.query.$select ? { ...item, '@microsoft.graph.downloadUrl': undefined } : item),
     [DOWNLOAD]: answer ?? (() => bytesResponse(200, bytes, { 'content-type': 'application/octet-stream' })),
   };
 }
@@ -100,7 +101,7 @@ test('read_file downloads from the address Microsoft signed, without the token',
   const { fetch, sent, ok } = setup(stored('Notes.txt', Buffer.from('Merhaba dünya'), { mimeType: 'text/plain' }));
   const file = await ok('read_file', { file_id: BOOK });
   assert.deepEqual(sent(), [ITEM, DOWNLOAD]);
-  assert.ok(fetch.calls[0].query.$select.endsWith(',@microsoft.graph.downloadUrl'));
+  assert.deepEqual(fetch.calls[0].query, {}, 'the address comes with the whole answer only');
   assert.equal(fetch.calls[1].query.tempauth, 'example-signature');
   assert.deepEqual(Object.keys(fetch.calls[1].headers).sort(), ['accept', 'user-agent']);
   assert.ok(!JSON.stringify(fetch.calls[1]).includes(TOKEN));

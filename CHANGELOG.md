@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `microsoft-365`, after the first use with a real account:
+  - `read_file` and `download_file` work. Microsoft Graph gives a file's download address with the item's whole answer only and leaves it out, without an error, when `$select` names it, so every file ended with "gave no address to download this file from".
+  - A search with `list_mail_messages` gives the same message ids as a list. Outlook ignores the request for lasting ids in a search, so its ids were others and stopped working when a message was moved; they are now translated (one more request per page).
+  - `create_event` and `update_event` say when Outlook saved the event without the Teams meeting asked for, as it does, without an error, for an account whose Teams is off or still being set up. They said the link was on its way.
+  - The text of a Teams message, and of a mail that comes as HTML, no longer has an empty line after each line: a line break of the HTML itself is a space.
+
 ## 0.4.0-rc.1 (2026-12-25)
 
 - `microsoft-365`: a new connector for one person's Microsoft 365 work or school account, through Microsoft Graph. It covers four parts, and a sign-in can take any of them and leave the others out, with the permissions of the parts taken only:
