@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-25)
 
 - `microsoft-365`: the calendar tools no longer take an agent's own UTC for the person's time. An agent nobody told where the person is works in UTC, and it passed that on as `time_zone`: "a meeting at 15:00" was made at 15:00 UTC, which is 18:00 in Istanbul, and a meeting at 10:00 there was told as 07:00.
   - `time_zone` is for a place or a zone the person names. Its text and those of `start` say so, in words tried with several models.
