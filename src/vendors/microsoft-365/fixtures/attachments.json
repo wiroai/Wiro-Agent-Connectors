@@ -1,0 +1,45 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('11111111-2222-4333-8444-555555555555')/messages('AAkALgAAAAAA')/attachments(id,name,contentType,size,isInline)",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.fileAttachment",
+      "id": "AAkALg-docx=",
+      "name": "Offer.docx",
+      "contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "size": 24511,
+      "isInline": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.fileAttachment",
+      "id": "AAkALg-pdf=",
+      "name": "Terms.pdf",
+      "contentType": "application/pdf",
+      "size": 181034,
+      "isInline": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.itemAttachment",
+      "id": "AAkALg-item=",
+      "name": "Last year's offer",
+      "contentType": null,
+      "size": 9120,
+      "isInline": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.referenceAttachment",
+      "id": "AAkALg-link=",
+      "name": "Prices.xlsx",
+      "contentType": null,
+      "size": 0,
+      "isInline": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.fileAttachment",
+      "id": "AAkALg-logo=",
+      "name": "logo.png",
+      "contentType": "image/png",
+      "size": 4210,
+      "isInline": true
+    }
+  ]
+}

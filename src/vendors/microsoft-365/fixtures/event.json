@@ -1,0 +1,73 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('11111111-2222-4333-8444-555555555555')/events/$entity",
+  "@odata.etag": "W/\"ZlnW4RIAV06KYYwlrfNZvQAAKGWwbw==\"",
+  "id": "AAMkAGIAAAoZDOFAAA=",
+  "subject": "Campaign review",
+  "isAllDay": false,
+  "isCancelled": false,
+  "isOrganizer": true,
+  "showAs": "busy",
+  "type": "singleInstance",
+  "seriesMasterId": null,
+  "isOnlineMeeting": true,
+  "onlineMeetingUrl": null,
+  "onlineMeeting": {
+    "joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_example%40thread.v2/0"
+  },
+  "responseStatus": {
+    "response": "organizer",
+    "time": "0001-01-01T00:00:00Z"
+  },
+  "start": {
+    "dateTime": "2026-12-28T11:00:00.0000000",
+    "timeZone": "UTC"
+  },
+  "end": {
+    "dateTime": "2026-12-28T11:45:00.0000000",
+    "timeZone": "UTC"
+  },
+  "location": {
+    "displayName": "Room 4"
+  },
+  "organizer": {
+    "emailAddress": {
+      "name": "Adele Vance",
+      "address": "adele@example.com"
+    }
+  },
+  "attendees": [
+    {
+      "type": "required",
+      "status": {
+        "response": "accepted",
+        "time": "2026-12-22T09:00:00Z"
+      },
+      "emailAddress": {
+        "name": "Alex Wilber",
+        "address": "alex@example.com"
+      }
+    },
+    {
+      "type": "optional",
+      "status": {
+        "response": "none",
+        "time": "0001-01-01T00:00:00Z"
+      },
+      "emailAddress": {
+        "name": "Megan Bowen",
+        "address": "megan@example.com"
+      }
+    }
+  ],
+  "recurrence": null,
+  "sensitivity": "normal",
+  "categories": [],
+  "hasAttachments": false,
+  "isReminderOn": true,
+  "reminderMinutesBeforeStart": 15,
+  "webLink": "https://outlook.office365.com/owa/?itemid=AAMkAGIAAAoZDOFAAA%3D&exvsurl=1&path=/calendar/item",
+  "body": {
+    "contentType": "text",
+    "content": "Agenda:\r\n1. Numbers\r\n2. Next steps\r\n"
+  }
+}

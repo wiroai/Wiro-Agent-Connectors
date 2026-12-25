@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `microsoft-365`: a new connector for one person's Microsoft 365 work or school account, through Microsoft Graph. It covers four parts, and a sign-in can take any of them and leave the others out, with the permissions of the parts taken only:
+  - Outlook mail: find, read with attachments as text (Word, Excel, PowerPoint, text files, attached messages) or as files, drafts, sending, replies in their conversation, read and unread, and moving to a folder.
+  - The Outlook calendar: times when the person and up to 19 colleagues are free inside their working hours, events, and meetings with Teams links, moved, changed or cancelled, single or as a series.
+  - Files in the person's own OneDrive, or in OneDrive and SharePoint: search, folders, the text of Word, Excel, PowerPoint and text files, downloads, and uploads that never replace a file.
+  - Teams: the person's chats, or their chats and channels: reading, searching, sending a message or a reply.
+
+  Without `MICROSOFT_365_MAIL`, `MICROSOFT_365_CALENDAR`, `MICROSOFT_365_FILES` and `MICROSOFT_365_TEAMS` it covers every part the token allows.
+
 ## 0.3.2 (2026-12-07)
 
 - `google-ads`: a refused request names each error Google gives, which its top message ("Request contains an invalid argument") leaves out: the field, message and code of each Google Ads API error (from the `GoogleAdsFailure`), e.g. `Error: mutate_operations[1].campaign_operation.create.contains_eu_political_advertising: The required field was not present (field_error: REQUIRED).`, and the field, description and reason of each field the Data Manager API names. Up to 10 are listed, with the number of the rest; the value that failed, which Google echoes, is left out. A `mutate` without `partial_failure` gave only the top message before, so an agent could not tell which field to fix.

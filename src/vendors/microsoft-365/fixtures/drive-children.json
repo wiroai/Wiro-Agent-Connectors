@@ -1,0 +1,97 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(driveItem)",
+  "value": [
+    {
+      "id": "01NKDM7HJ32RHMKQ7XVBGLUUAHBKTYPES1",
+      "name": "Finance & Sales",
+      "size": 481033,
+      "folder": {
+        "childCount": 12
+      },
+      "webUrl": "https://example-my.sharepoint.com/personal/adele/Documents/Finance%20%26%20Sales",
+      "lastModifiedDateTime": "2026-12-20T07:00:00Z",
+      "lastModifiedBy": {
+        "user": {
+          "displayName": "Adele Vance",
+          "email": "adele@example.com"
+        }
+      },
+      "parentReference": {
+        "driveType": "business",
+        "driveId": "b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7",
+        "id": "01NKDM7HN6Y2GOVW7725BZO354PWSELRRZ",
+        "path": "/drives/b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7/root:"
+      }
+    },
+    {
+      "id": "01NKDM7HMOJTVYMDOSXFDK2QJDXCDI3WUK",
+      "name": "Budget 2027.xlsx",
+      "size": 20314,
+      "webUrl": "https://example-my.sharepoint.com/personal/adele/Documents/Budget%202027.xlsx",
+      "lastModifiedDateTime": "2026-12-22T10:15:00Z",
+      "lastModifiedBy": {
+        "user": {
+          "displayName": "Alex Wilber",
+          "email": "alex@example.com"
+        }
+      },
+      "parentReference": {
+        "driveType": "business",
+        "driveId": "b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7",
+        "id": "01NKDM7HN6Y2GOVW7725BZO354PWSELRRZ",
+        "path": "/drives/b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7/root:"
+      },
+      "file": {
+        "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "hashes": {
+          "quickXorHash": "example"
+        }
+      }
+    },
+    {
+      "id": "01NKDM7HJ32RHMKQ7XVBGLUUAHBKNOTEB1",
+      "name": "Team notes",
+      "size": 9120,
+      "folder": {
+        "childCount": 2
+      },
+      "package": {
+        "type": "oneNote"
+      },
+      "webUrl": "https://example-my.sharepoint.com/personal/adele/Documents/Team%20notes",
+      "lastModifiedDateTime": "2026-12-19T07:00:00Z",
+      "parentReference": {
+        "driveType": "business",
+        "driveId": "b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7",
+        "id": "01NKDM7HN6Y2GOVW7725BZO354PWSELRRZ",
+        "path": "/drives/b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7/root:"
+      }
+    },
+    {
+      "id": "01NKDM7HJ32RHMKQ7XVBGLUUAHBSHORTC1",
+      "name": "Brand assets",
+      "size": 0,
+      "webUrl": "https://example-my.sharepoint.com/personal/adele/Documents/Brand%20assets",
+      "lastModifiedDateTime": "2026-11-02T07:00:00Z",
+      "parentReference": {
+        "driveType": "business",
+        "driveId": "b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7",
+        "id": "01NKDM7HN6Y2GOVW7725BZO354PWSELRRZ",
+        "path": "/drives/b!t18F8ybsHUq1z3LTz8xvZqP8zaSWjkFNhsME-Fepo75dTf9vQKfeRblBZjoSQrd7/root:"
+      },
+      "remoteItem": {
+        "id": "01AZJL5PN6Y2GOVW7725BZO354PWSELRRZ",
+        "name": "Assets",
+        "folder": {
+          "childCount": 40
+        },
+        "webUrl": "https://example.sharepoint.com/sites/brand/Shared%20Documents/Assets",
+        "parentReference": {
+          "driveId": "b!brandsite",
+          "driveType": "documentLibrary"
+        }
+      }
+    }
+  ],
+  "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/drive/root/children?$top=25&$select=id%2cname&$skiptoken=UGFnZWQ9VFJVRSZwX0ZpbGVMZWFmUmVm"
+}

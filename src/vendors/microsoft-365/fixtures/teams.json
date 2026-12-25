@@ -1,0 +1,17 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#teams",
+  "value": [
+    {
+      "id": "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b",
+      "displayName": "Marketing",
+      "description": "Campaigns and events",
+      "isArchived": false
+    },
+    {
+      "id": "13be6971-79db-4f33-9d41-b25589ca25af",
+      "displayName": "Summer fair 2024",
+      "description": "",
+      "isArchived": true
+    }
+  ]
+}

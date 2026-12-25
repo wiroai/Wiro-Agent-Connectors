@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { jsonResponse } from '../../../tests/helpers.mjs';
+import { fx, graphError, setup } from './testing.mjs';
+
+// Teams: chats, channels, and the messages in both.
+
+const CHAT = '19:1c5b01696d2e4a179c292bc9cf04e63b@thread.v2';
+const TEAM = 'fbe2bf47-16c8-47cf-b4a5-4b9b187c508b';
+const CHANNEL = '19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2';
+const MESSAGES = `/chats/${CHAT}/messages`;
+const POSTS = `/teams/${TEAM}/channels/${CHANNEL}/messages`;
+const inChannel = { team_id: TEAM, channel_id: CHANNEL };
+
+test('list_chats lists the chats with their people and last message', async () => {
+  const { fetch, ok } = setup({ 'GET /me/chats': fx('chats.json') });
+  const { chats, nextCursor } = await ok('list_chats');
+  assert.deepEqual(fetch.calls[0].query, { $expand: 'members,lastMessagePreview', $orderby: 'lastMessagePreview/createdDateTime desc', $top: '25' });
+  assert.equal(nextCursor, undefined);
+  assert.deepEqual(chats, [
+    {
+      id: CHAT, chatType: 'group', topic: 'Spring campaign', members: ['Adele Vance', 'Alex Wilber', 'Ayşe Yılmaz'],
+      lastMessage: { createdDateTime: '2026-12-24T07:55:49Z', from: 'Alex Wilber', text: 'See you at two then' }, webUrl: 'https://teams.microsoft.com/l/chat/19%3A1c5b/0',
+    },
+    {
+      id: '19:11111111-2222-4333-8444-555555555555_73761f06-2ac9-469c-9f10-279a8cc267f9@unq.gbl.spaces', chatType: 'oneOnOne', members: ['Adele Vance', 'Megan Bowen'],
+      lastMessage: { createdDateTime: '2026-12-22T10:40:00Z', from: 'Megan Bowen', deleted: true }, webUrl: 'https://teams.microsoft.com/l/chat/19%3A1111/0',
+    },
+  ]);
+});
+
+test('list_chats finds a chat by a person\'s name, page after page', async () => {
+  const others = Array.from({ length: 25 }, (_, index) => ({ id: `19:other${index}@thread.v2`, topic: null, chatType: 'oneOnOne', members: [{ displayName: 'Someone Else', email: `person${index}@example.com` }] }));
+  const pages = (last) => (request) => {
+    const page = Number(request.query.$skiptoken ?? 1);
+    return { value: page === last ? fx('chats.json').value : others, '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/chats?$top=25&$skiptoken=${page + 1}` };
+  };
+  const third = setup({ 'GET /me/chats': pages(3) });
+  const found = await third.ok('list_chats', { query: 'ayse yilmaz' });
+  assert.deepEqual([found.chats.map((chat) => chat.id), third.fetch.calls.length], [[CHAT], 3], 'without accents, on the third page');
+
+  const far = setup({ 'GET /me/chats': pages(8) });
+  const first = await far.ok('list_chats', { query: 'megan' });
+  assert.deepEqual([first.chats, far.fetch.calls.length], [[], 6]);
+  const next = await far.ok('list_chats', { cursor: first.nextCursor });
+  assert.deepEqual([next.chats.length, far.fetch.calls.length], [1, 8], 'the cursor keeps the words and goes on');
+});
+
+test('list_chats does without the last messages when Teams refuses them', async () => {
+  const { fetch, ok } = setup({ 'GET /me/chats': (request) => (request.query.$orderby ? graphError(400, 'BadRequest', 'Query option \'OrderBy\' is not allowed.') : { value: [{ id: CHAT, chatType: 'group' }] }) });
+  assert.deepEqual(await ok('list_chats'), { chats: [{ id: CHAT, chatType: 'group' }] });
+  assert.deepEqual(fetch.calls[1].query, { $expand: 'members', $top: '25' });
+
+  // Any other refusal is one.
+  const denied = setup({ 'GET /me/chats': () => graphError(403, 'Forbidden', 'Missing scope permissions') });
+  assert.equal((await denied.fails('list_chats')).status, 403);
+  assert.equal(denied.fetch.calls.length, 1);
+});
+
+test('list_chat_messages reads what people wrote, and leaves Teams\' own notices out', async () => {
+  const { fetch, ok } = setup({ [`GET ${MESSAGES}`]: (request) => (request.query.$skiptoken ? { value: [] } : fx('chat-messages.json')) });
+  const { messages, nextCursor } = await ok('list_chat_messages', { chat_id: CHAT, max_results: 4 });
+  assert.equal(fetch.calls[0].path, `/v1.0/chats/${encodeURIComponent(CHAT)}/messages`);
+  // Without the order, Teams puts the message changed last first.
+  assert.deepEqual(fetch.calls[0].query, { $top: '4', $orderby: 'createdDateTime desc' });
+  assert.deepEqual(messages, [
+    { id: '1766562949616', createdDateTime: '2026-12-24T07:55:49.616Z', from: 'Alex Wilber', text: 'See you at two 🙂', quotes: { messageId: '1766562900000', from: 'Adele Vance', text: 'Can we meet today?' } },
+    {
+      id: '1766562900000', createdDateTime: '2026-12-24T07:55:00.000Z', from: 'Adele Vance', text: 'Can we meet today?\nThe plan is attached.', edited: true,
+      files: [{ name: 'Plan.docx', url: 'https://example.sharepoint.com/sites/marketing/Shared%20Documents/Plan.docx' }],
+    },
+    { id: '1766562800000', createdDateTime: '2026-12-24T07:53:20.000Z', from: 'Alex Wilber', deleted: true },
+    { id: '1766562600000', createdDateTime: '2026-12-24T07:50:00.000Z', from: 'Build bot', text: 'Build 42 passed', importance: 'high' },
+  ]);
+  assert.deepEqual(await ok('list_chat_messages', { chat_id: CHAT, cursor: nextCursor }), { messages: [] });
+  assert.equal(fetch.calls[1].query.$skiptoken, '1.kv3xeqyzmmrjy3dhpbr3fxzxqwm3r');
+});
+
+test('search_messages finds messages in chats and channels, with where each is', async () => {
+  const { fetch, ok } = setup({ 'POST /search/query': fx('message-search.json') });
+  // No total: Microsoft counts only the messages on the page.
+  assert.deepEqual(await ok('search_messages', { query: 'budget from:alex' }), {
+    messages: [
+      { id: '1766562949616', chatId: CHAT, createdDateTime: '2026-12-24T07:55:49Z', from: 'Alex Wilber', text: 'the budget is ready', webUrl: 'https://teams.microsoft.com/l/message/19%3A1c5b/1766562949616' },
+      { id: '1766400000001', teamId: TEAM, channelId: CHANNEL, createdDateTime: '2026-12-22T10:40:00Z', from: 'Megan Bowen', subject: 'Trade fair', text: 'Budget for the fair', webUrl: 'https://teams.microsoft.com/l/message/19%3A4a95/1766400000001' },
+    ],
+  });
+  assert.deepEqual(fetch.calls[0].json, { requests: [{ entityTypes: ['chatMessage'], query: { queryString: 'budget from:alex' }, from: 0, size: 25 }] });
+
+  // Whether the permission for chats is enough for a search is written nowhere: a refusal then says what may be missing.
+  const denied = { 'POST /search/query': () => graphError(403, 'Forbidden', 'Access is denied.') };
+  assert.match((await setup(denied, { parts: { teams: 'chats' } }).fails('search_messages', { query: 'x' })).error, /^Microsoft 365 did not allow the search: it may need the permission for channels too, which this connection leaves out\. list_chats finds a chat/);
+  assert.match((await setup(denied).fails('search_messages', { query: 'x' })).error, /^Microsoft 365 did not allow it/);
+});
+
+test('send_chat_message sends the text as people wrote it, once', async () => {
+  const { fetch, sent, ok } = setup({ [`POST ${MESSAGES}`]: () => jsonResponse(201, { id: '1766600000000', createdDateTime: '2026-12-24T09:00:00Z', webUrl: null }) });
+  assert.deepEqual(await ok('send_chat_message', { chat_id: CHAT, text: 'Hi all,\nthe plan: https://example.com/a?b=1&c=2, <3' }), { sent: true, chatId: CHAT, messageId: '1766600000000', createdDateTime: '2026-12-24T09:00:00Z' });
+  assert.deepEqual(sent(), [`POST ${MESSAGES}`]);
+  assert.deepEqual(fetch.calls[0].json, { body: { contentType: 'html', content: 'Hi all,<br>the plan: <a href="https://example.com/a?b=1&amp;c=2">https://example.com/a?b=1&amp;c=2</a>, &lt;3' } });
+});
+
+test('list_channels lists the teams, then the channels of one', async () => {
+  const { fetch, ok } = setup({ 'GET /me/joinedTeams': fx('teams.json'), [`GET /teams/${TEAM}/channels`]: fx('channels.json') });
+  assert.deepEqual(await ok('list_channels'), {
+    teams: [{ id: TEAM, displayName: 'Marketing', description: 'Campaigns and events' }, { id: '13be6971-79db-4f33-9d41-b25589ca25af', displayName: 'Summer fair 2024', isArchived: true }],
+  });
+  assert.equal(fetch.calls[0].url, 'https://graph.microsoft.com/v1.0/me/joinedTeams', 'Teams takes no options here');
+  assert.deepEqual(await ok('list_channels', { team_id: TEAM }), {
+    channels: [
+      { id: CHANNEL, displayName: 'General', description: 'Everything', webUrl: 'https://teams.microsoft.com/l/channel/19%3A4a95/General' },
+      { id: '19:09fc54a3141a45d0bc769cf506d2e079@thread.skype', displayName: 'Budget', membershipType: 'private', webUrl: 'https://teams.microsoft.com/l/channel/19%3A09fc/Budget' },
+    ],
+  });
+});
+
+test('list_channel_messages reads the posts with their replies, or one post\'s replies', async () => {
+  const reply = fx('channel-messages.json').value[0].replies[0];
+  const { fetch, ok } = setup({ [`GET ${POSTS}`]: fx('channel-messages.json'), [`GET ${POSTS}/1766500000001/replies`]: { value: [reply], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/x?$skiptoken=2' } });
+  assert.deepEqual((await ok('list_channel_messages', inChannel)).messages, [
+    {
+      id: '1766500000001', createdDateTime: '2026-12-23T09:00:00.000Z', from: 'Megan Bowen', subject: 'Trade fair', text: 'Who can take the stand on Saturday?', importance: 'urgent', webUrl: 'https://teams.microsoft.com/l/message/19%3A4a95/1766500000001',
+      replyCount: 2,
+      replies: [{ id: '1766500000005', createdDateTime: '2026-12-23T09:00:00.000Z', from: 'Adele Vance', text: 'Not me, sorry' }, { id: '1766500000009', createdDateTime: '2026-12-24T09:00:00.000Z', from: 'Alex Wilber', text: 'I can' }],
+    },
+    { id: '1766400000000', createdDateTime: '2026-12-22T09:00:00.000Z', from: 'Alex Wilber', text: 'New prices are in the folder', webUrl: 'https://teams.microsoft.com/l/message/19%3A4a95/1766400000000' },
+  ]);
+  assert.deepEqual(fetch.calls[0].query, { $top: '10', $expand: 'replies' });
+
+  const page = await ok('list_channel_messages', { ...inChannel, message_id: '1766500000001', max_results: 1 });
+  assert.deepEqual(page.replies.map((one) => one.text), ['I can']);
+  await ok('list_channel_messages', { ...inChannel, cursor: page.nextCursor });
+  assert.deepEqual([fetch.calls.at(-1).path.split('/').at(-1), fetch.calls.at(-1).query], ['replies', { $skiptoken: '2' }], 'the cursor stays with the post');
+});
+
+test('of a long thread the newest replies are shown', async () => {
+  const [post] = fx('channel-messages.json').value;
+  const replies = Array.from({ length: 12 }, (_, index) => ({ ...post.replies[0], id: `r${index}`, createdDateTime: `2026-12-24T09:${String(index).padStart(2, '0')}:00Z` })).reverse();
+  const { ok } = setup({ [`GET ${POSTS}`]: { value: [{ ...post, replies }] } });
+  const [shown] = (await ok('list_channel_messages', inChannel)).messages;
+  assert.deepEqual([shown.replyCount, shown.replies, shown.newestReplies.map((one) => one.id)], [12, undefined, ['r7', 'r8', 'r9', 'r10', 'r11']]);
+});
+
+test('send_channel_message posts, or answers a post', async () => {
+  const { fetch, ok, fails } = setup({
+    [`POST ${POSTS}`]: () => jsonResponse(201, { id: '1766600000001', createdDateTime: '2026-12-24T09:00:00Z', webUrl: 'https://teams.microsoft.com/l/message/1' }),
+    [`POST ${POSTS}/1766500000001/replies`]: () => jsonResponse(201, { id: '1766600000002', replyToId: '1766500000001', createdDateTime: '2026-12-24T09:00:00Z' }),
+  });
+  assert.deepEqual(await ok('send_channel_message', { ...inChannel, subject: 'Fair', text: 'We go' }), { sent: true, messageId: '1766600000001', createdDateTime: '2026-12-24T09:00:00Z', webUrl: 'https://teams.microsoft.com/l/message/1' });
+  assert.deepEqual(fetch.calls[0].json, { subject: 'Fair', body: { contentType: 'html', content: 'We go' } });
+  assert.equal((await ok('send_channel_message', { ...inChannel, text: 'Fine', reply_to_message_id: '1766500000001' })).replyToId, '1766500000001');
+  assert.deepEqual(fetch.calls[1].json, { body: { contentType: 'html', content: 'Fine' } });
+
+  assert.equal((await fails('send_channel_message', { ...inChannel, text: 'x', subject: 'y', reply_to_message_id: '1' })).error, 'A reply has no subject of its own: leave subject out. Nothing was sent.');
+  assert.match((await fails('send_channel_message', { ...inChannel, text: ' \n ' })).error, /^Invalid arguments/);
+  assert.equal(fetch.calls.length, 2);
+});
+
+test('a chat or channel that is not there says where its id comes from', async () => {
+  const gone = () => graphError(404, 'NotFound', 'NotFound');
+  const { fails } = setup({ [`GET ${MESSAGES}`]: gone, [`GET ${POSTS}`]: gone });
+  assert.match((await fails('list_chat_messages', { chat_id: CHAT })).error, /^Teams found no such chat: take chat_id from list_chats \(HTTP 404\)/);
+  assert.match((await fails('list_channel_messages', inChannel)).error, /^Teams found no such team, channel or message: take the ids from list_channels and list_channel_messages/);
+});

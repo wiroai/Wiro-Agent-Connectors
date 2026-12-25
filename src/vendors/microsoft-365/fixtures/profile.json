@@ -1,0 +1,8 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users(id,displayName,mail,userPrincipalName,jobTitle)/$entity",
+  "id": "11111111-2222-4333-8444-555555555555",
+  "displayName": "Adele Vance",
+  "mail": "adele@example.com",
+  "userPrincipalName": "adele@example.com",
+  "jobTitle": "Retail Manager"
+}

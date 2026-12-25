@@ -61,6 +61,7 @@ Each connector links to its own page: what it does, every credential step by ste
 | [`mailchimp`](./src/vendors/mailchimp/README.md) | [Mailchimp](https://mailchimp.com) email marketing: audiences and members, campaigns (draft, content, checklist, test, send, schedule), templates, segments and tags, reports and automations | Mailchimp sign-in (access token and data center) or API key | Available |
 | [`mastodon`](./src/vendors/mastodon/README.md) | [Mastodon](https://joinmastodon.org) on your own server: posts within its limits with visibility, content warnings, polls and media with alt text, replies and threads, scheduled posts, deletes, your posts with their numbers, and the rest of the Mastodon API | Server address and access token | Available |
 | [`meta-ads`](./src/vendors/meta-ads/README.md) | [Meta Ads](https://www.facebook.com/business/ads): insights with breakdowns; campaigns, ad sets and ads created paused, turned on, re-budgeted or deleted; image, video and carousel creatives with uploads; audiences and targeting; and the rest of the Marketing API inside your chosen ad accounts | Your own app's sign-in, or a system user token | Available |
+| [`microsoft-365`](./src/vendors/microsoft-365/README.md) | [Microsoft 365](https://www.microsoft.com/en-us/microsoft-365) for one person: Outlook mail (find, read with attachments, draft, reply, send, file), free times with colleagues and meetings with Teams links, OneDrive and SharePoint files (Word, Excel and PowerPoint read as text, downloads, uploads), and Teams chats and channels (read, search, send). Each part can be left out | Microsoft OAuth access token | Available |
 | [`notion`](./src/vendors/notion/README.md) | [Notion](https://www.notion.com) pages and databases: search, read pages as Markdown or blocks, query databases with filters, create pages and rows, add and edit content, update properties, move to the trash and restore, and the rest of the API | Notion API token | Available |
 | [`pinterest`](./src/vendors/pinterest/README.md) | [Pinterest](https://www.pinterest.com) organic Pins: image and video Pins on boards and sections with title, description, link and alt text, boards and sections, Pin and account analytics, and the rest of the API v5 (no ads) | OAuth access token of your own Pinterest app | Available |
 | [`qiita`](./src/vendors/qiita/README.md) | [Qiita](https://qiita.com) articles: saved as limited-share articles for review and made public when asked, updates and deletes, your articles with likes, stocks, comments and page views, tags, and a search of Qiita | Personal access token | Available |
@@ -121,6 +122,7 @@ DEVTO_APIKEY=your-key npx -y @wiro-ai/wiro-agent-connectors devto
 | `mailchimp` | `MAILCHIMP_APIKEY`, or `MAILCHIMP_ACCESS_TOKEN` with `MAILCHIMP_SERVER` (alternatives) | An API key from Mailchimp → Profile → Extras → API keys → Create A Key (the whole key, with its last part such as `-us19`); or an access token from your own registered Mailchimp app with its data center (such as `us19`). |
 | `mastodon` | `MASTODON_INSTANCEURL`, `MASTODON_TOKEN` | Your server's address (such as `https://mastodon.social`) and the access token of an application you create under Preferences → Development with the scopes `read:accounts`, `read:statuses`, `write:media`, `write:statuses`. |
 | `meta-ads` | `META_ADS_ACCESS_TOKEN` (with `META_ADS_APPSECRET_PROOF` when your app requires it), or `META_ADS_SYSTEMUSERTOKEN`; optional `META_ADS_PAGEMAPPINGS` | A user token from your own Meta app's sign-in, or a system user token from Meta Business Settings → Users → System users with the ad accounts assigned ([step by step](./src/vendors/meta-ads/README.md)). |
+| `microsoft-365` | `MICROSOFT_365_ACCESS_TOKEN`; optional `MICROSOFT_365_MAIL`, `MICROSOFT_365_CALENDAR`, `MICROSOFT_365_FILES`, `MICROSOFT_365_TEAMS` | A Microsoft Graph access token with the delegated permissions of the parts you use, from your own app in Microsoft Entra ([step by step](./src/vendors/microsoft-365/README.md)). The optional ones name the parts the connection covers (`on`; for files `own` or `all`; for Teams `chats` or `all`); without them it covers every part the token allows. |
 | `notion` | `NOTION_TOKEN` | An internal connection's API token from Notion's Developer portal (Workspace Owners; then share pages with the connection), or a personal access token from notion.so/developers/tokens. |
 | `pinterest` | `PINTEREST_ACCESS_TOKEN` | A current access token of your own Pinterest app (developers.pinterest.com → My apps), with the scopes `boards:read`, `boards:write`, `pins:read`, `pins:write`, `user_accounts:read`. Creating Pins needs Standard access. |
 | `qiita` | `QIITA_TOKEN` | qiita.com → Settings → Applications → Personal access tokens → Generate new token, with `read_qiita` and `write_qiita`. |
@@ -808,6 +810,40 @@ Every tool carries honest MCP annotations, derived from what it does: a read too
 | `delete_object` | delete | Deletes a campaign, ad set or ad (Meta keeps it as DELETED). |
 | `api_get` | read | Any other Marketing API GET under `/v26.0/`, inside the chosen ad accounts. |
 | `api_request` | write | A POST or DELETE under `/v26.0/` inside the chosen ad accounts, such as editing targeting or a name. Sent once, never retried. |
+
+### microsoft-365
+
+[Credentials, setup and limits](./src/vendors/microsoft-365/README.md).
+
+| Tool | Kind | What it does |
+| --- | --- | --- |
+| `get_profile` | read | The connected account's name, mail address and job title, and the parts the connection covers. A quick check that the sign-in works. |
+| `list_mail_messages` | read | Messages, newest first, by folder, unread state, time or conversation, or by an Outlook search such as `from:alex subject:invoice`: sender, recipients, subject, time, a preview and whether each is read. |
+| `get_mail_message` | read | One message: its body as text (or as HTML), without the mail quoted below it when asked, and its attachments with their ids. A long body comes in parts that join up (`content_offset`). |
+| `get_mail_attachment` | read | An attachment's text (a Word, Excel or PowerPoint file, a text file, an attached message), or with `format: "file"` the file itself for the host. |
+| `list_mail_folders` | read | The mail folders with their ids and their numbers of messages and unread ones, and the folders inside one. |
+| `create_mail_draft` | create | Saves a new mail or a reply that quotes the original as a draft, in plain text or HTML. Nothing is sent. |
+| `send_mail_draft` | create | Sends a saved draft as it is. |
+| `send_mail` | create | Sends a new mail or a reply, to the sender or to everyone on the message, right away. |
+| `mark_mail_as_read` | update | Marks up to 20 messages read, or unread with `read: false`. |
+| `move_mail_messages` | update | Moves up to 20 messages to another folder: the archive, one of the person's own, or Deleted Items. |
+| `find_free_slots` | read | Times when the person and up to 19 colleagues are all free, inside everyone's working hours or the hours given, with each one's busy times. Up to 60 days per call, with a cursor. |
+| `list_events` | read | The calendar's events in time order, each date of a repeating event by itself, filtered by words in the subject, the place or the people, with a cursor. |
+| `get_event` | read | One event with its text, the attendees' answers, the Teams link, the reminder and how it repeats. |
+| `create_event` | create | Creates an event or a meeting: attendees get an invitation, `online_meeting` adds a Teams link, `repeat` makes a series. |
+| `update_event` | update | Moves or changes an event, one date of a series or the whole series: only what is given changes, and attendees are told. |
+| `delete_event` | delete | Deletes an event; the attendees of a meeting the person organizes get a cancellation. |
+| `list_files` | read | Files and folders by name and content across OneDrive and SharePoint, or what is in a folder, with a cursor. |
+| `read_file` | read | A file's text, by its id or its link: Word, Excel sheet by sheet, PowerPoint, and text files. A long text comes in parts (`content_offset`). |
+| `download_file` | read | Hands a file to the host as a file, after checking its size against the host's file limit (25 MiB in the stdio CLI). |
+| `upload_file` | create | Saves a new file from a public https URL (up to 50 MB) or from text. It never replaces one: `if_exists` decides between stopping and another name. |
+| `list_chats` | read | The person's Teams chats, newest first, with their members and last message, found by a colleague's name or the topic. |
+| `list_chat_messages` | read | The messages of one chat, newest first, with their files and what they quote. |
+| `search_messages` | read | Teams messages by words, sender or date, in chats and channels, with the place each one is in. |
+| `send_chat_message` | create | Sends a message to a chat as the person. |
+| `list_channels` | read | The teams the person is in, or the channels of one of them. |
+| `list_channel_messages` | read | The posts of a channel, those with the latest activity first, with their newest replies, or all replies of one post. |
+| `send_channel_message` | create | Posts in a channel, or answers a post there, as the person. |
 
 ### notion
 

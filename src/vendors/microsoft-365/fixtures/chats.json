@@ -1,0 +1,95 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#chats(members())",
+  "@odata.count": 2,
+  "value": [
+    {
+      "id": "19:1c5b01696d2e4a179c292bc9cf04e63b@thread.v2",
+      "topic": "Spring campaign",
+      "chatType": "group",
+      "createdDateTime": "2026-11-03T20:29:59Z",
+      "lastUpdatedDateTime": "2026-12-24T07:55:49Z",
+      "webUrl": "https://teams.microsoft.com/l/chat/19%3A1c5b/0",
+      "members": [
+        {
+          "@odata.type": "#microsoft.graph.aadUserConversationMember",
+          "id": "ZWUwZjVhZTItOGJjNi00YWU1LTg0NjYtN2RhZWViYmZhMDYy",
+          "roles": [],
+          "displayName": "Adele Vance",
+          "userId": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+          "email": "adele@example.com"
+        },
+        {
+          "@odata.type": "#microsoft.graph.aadUserConversationMember",
+          "id": "ZWUwZjVhZTItOGJjNi00YWU1LTg0NjYtN2RhZWViYmZhMDYy",
+          "roles": [],
+          "displayName": "Alex Wilber",
+          "userId": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+          "email": "alex@example.com"
+        },
+        {
+          "@odata.type": "#microsoft.graph.aadUserConversationMember",
+          "id": "ZWUwZjVhZTItOGJjNi00YWU1LTg0NjYtN2RhZWViYmZhMDYy",
+          "roles": [],
+          "displayName": "Ayşe Yılmaz",
+          "userId": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+          "email": "ayşe@example.com"
+        }
+      ],
+      "lastMessagePreview": {
+        "id": "1766562949616",
+        "createdDateTime": "2026-12-24T07:55:49Z",
+        "isDeleted": false,
+        "messageType": "message",
+        "body": {
+          "contentType": "html",
+          "content": "<div>See you at <b>two</b>&nbsp;then</div>"
+        },
+        "from": {
+          "user": {
+            "displayName": "Alex Wilber"
+          }
+        }
+      }
+    },
+    {
+      "id": "19:11111111-2222-4333-8444-555555555555_73761f06-2ac9-469c-9f10-279a8cc267f9@unq.gbl.spaces",
+      "topic": null,
+      "chatType": "oneOnOne",
+      "createdDateTime": "2026-10-01T20:29:59Z",
+      "webUrl": "https://teams.microsoft.com/l/chat/19%3A1111/0",
+      "members": [
+        {
+          "@odata.type": "#microsoft.graph.aadUserConversationMember",
+          "id": "ZWUwZjVhZTItOGJjNi00YWU1LTg0NjYtN2RhZWViYmZhMDYy",
+          "roles": [],
+          "displayName": "Adele Vance",
+          "userId": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+          "email": "adele@example.com"
+        },
+        {
+          "@odata.type": "#microsoft.graph.aadUserConversationMember",
+          "id": "ZWUwZjVhZTItOGJjNi00YWU1LTg0NjYtN2RhZWViYmZhMDYy",
+          "roles": [],
+          "displayName": "Megan Bowen",
+          "userId": "73761f06-2ac9-469c-9f10-279a8cc267f9",
+          "email": "megan@example.com"
+        }
+      ],
+      "lastMessagePreview": {
+        "id": "1766400000000",
+        "createdDateTime": "2026-12-22T10:40:00Z",
+        "isDeleted": true,
+        "messageType": "message",
+        "body": {
+          "contentType": "text",
+          "content": ""
+        },
+        "from": {
+          "user": {
+            "displayName": "Megan Bowen"
+          }
+        }
+      }
+    }
+  ]
+}

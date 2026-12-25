@@ -1,0 +1,11 @@
+{
+  "read": { "tool": "list_mail_messages", "args": { "folder": "inbox", "max_results": 5 } },
+  "write": {
+    "tool": "create_mail_draft",
+    "args": {
+      "subject": "Connector smoke test {{timestamp}}",
+      "body": "A draft from the connector smoke test. It was never sent."
+    },
+    "note": "Saves a draft with no recipient; nothing is sent. Delete it from Drafts in Outlook."
+  }
+}
