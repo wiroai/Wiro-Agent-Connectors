@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0-rc.2 (2026-12-25)
 
 - `microsoft-365`, after the first use with a real account:
   - `read_file` and `download_file` work. Microsoft Graph gives a file's download address with the item's whole answer only and leaves it out, without an error, when `$select` names it, so every file ended with "gave no address to download this file from".
