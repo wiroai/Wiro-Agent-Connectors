@@ -24,7 +24,7 @@ The connectors by area, named as `--list` prints them:
 | Social and video | `bluesky`, `facebook-pages`, `instagram`, `linkedin`, `mastodon`, `pinterest`, `reddit`, `threads`, `tiktok`, `tumblr`, `twitter` (X), `youtube` |
 | Ads and analytics | `google-ads`, `meta-ads`, `ga4`, `google-search-console`, `google-merchant-center` |
 | Google services | `blogger`, `gmail`, `google-business`, `google-calendar`, `google-drive`, `google-play`, `firebase` |
-| Microsoft 365 | `microsoft-365` (Outlook mail and calendar, OneDrive and SharePoint files, Teams; prerelease, npm tag `next`) |
+| Microsoft 365 | `microsoft-365` (Outlook mail and calendar, OneDrive and SharePoint files, Teams) |
 | Mobile apps and attribution | `apple-appstore`, `adapty`, `revenuecat`, `adjust`, `roasit` |
 | Writing and knowledge | `beehiiv`, `devto`, `hashnode`, `notion`, `qiita`, `kaggle` |
 | Email and CRM | `apollo`, `brevo`, `mailchimp`, `sendgrid` |

@@ -6,7 +6,7 @@ Microsoft has MCP servers of its own for Microsoft 365, [Work IQ](https://learn.
 
 | Connector | What it can do | Auth | Status |
 | --- | --- | --- | --- |
-| `microsoft-365` | [Microsoft 365](https://www.microsoft.com/en-us/microsoft-365) for one person: Outlook mail (find, read with attachments, draft, reply, send, file), free times with colleagues and meetings with Teams links, OneDrive and SharePoint files (Word, Excel and PowerPoint read as text, downloads, uploads), and Teams chats and channels (read, search, send). Each part can be left out | Microsoft OAuth access token | Prerelease (npm tag `next`) |
+| `microsoft-365` | [Microsoft 365](https://www.microsoft.com/en-us/microsoft-365) for one person: Outlook mail (find, read with attachments, draft, reply, send, file), free times with colleagues and meetings with Teams links, OneDrive and SharePoint files (Word, Excel and PowerPoint read as text, downloads, uploads), and Teams chats and channels (read, search, send). Each part can be left out | Microsoft OAuth access token | Available |
 
 | Connector | Environment variables | Where to get them |
 | --- | --- | --- |

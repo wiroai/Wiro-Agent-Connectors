@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-25)
 
+- `microsoft-365`, the new connector for one person's Microsoft 365 work or school account, is out of its prereleases. What it does stands under 0.4.0-rc.1 below, and what the first real account changed under 0.4.0-rc.2 and here.
 - `microsoft-365`, `search_messages`:
   - A connection for chats alone no longer shows messages of channels. Microsoft puts every permission a company has approved for the app into the token, so the search of a person who left the channels out could find their channels' messages too. They are left out of the results now.
   - Microsoft searches Teams messages only for a token that may read chats and channels. The refusal a connection for chats alone gets now says so, and names what works without the search: `list_chats` and `list_chat_messages`.
