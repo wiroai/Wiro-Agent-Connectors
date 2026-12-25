@@ -26,7 +26,9 @@
                   }
                 },
                 "chatId": "19:1c5b01696d2e4a179c292bc9cf04e63b@thread.v2",
-                "channelIdentity": {}
+                "channelIdentity": {
+                  "channelId": "19:1c5b01696d2e4a179c292bc9cf04e63b@thread.v2"
+                }
               }
             },
             {
@@ -45,6 +47,7 @@
                     "address": "megan@example.com"
                   }
                 },
+                "chatId": "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2",
                 "channelIdentity": {
                   "teamId": "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b",
                   "channelId": "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"

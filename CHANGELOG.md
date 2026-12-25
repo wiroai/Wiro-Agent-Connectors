@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `microsoft-365`, `search_messages`:
+  - A connection for chats alone no longer shows messages of channels. Microsoft puts every permission a company has approved for the app into the token, so the search of a person who left the channels out could find their channels' messages too. They are left out of the results now.
+  - Microsoft searches Teams messages only for a token that may read chats and channels. The refusal a connection for chats alone gets now says so, and names what works without the search: `list_chats` and `list_chat_messages`.
+  - A message found in a chat has a `chatId` only, and one found in a channel a `teamId` and a `channelId` only. Microsoft gives both ids for both, so a chat's message named a channel that does not exist.
+- `microsoft-365`: `list_chat_messages` and `send_chat_message` refuse the id of a channel. Microsoft takes it where a chat's id goes and posts in the channel, so a connection for chats alone, or an agent that may not use `send_channel_message`, could still write in a channel. Whether an id from Teams' first years (`@thread.skype`) is a chat's or a channel's, Teams is asked first.
+
 ## 0.4.0-rc.2 (2026-12-25)
 
 - `microsoft-365`, after the first use with a real account:

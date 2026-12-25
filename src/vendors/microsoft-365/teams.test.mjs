@@ -93,10 +93,61 @@ test('search_messages finds messages in chats and channels, with where each is',
   });
   assert.deepEqual(fetch.calls[0].json, { requests: [{ entityTypes: ['chatMessage'], query: { queryString: 'budget from:alex' }, from: 0, size: 25 }] });
 
-  // Whether the permission for chats is enough for a search is written nowhere: a refusal then says what may be missing.
-  const denied = { 'POST /search/query': () => graphError(403, 'Forbidden', 'Access is denied.') };
-  assert.match((await setup(denied, { parts: { teams: 'chats' } }).fails('search_messages', { query: 'x' })).error, /^Microsoft 365 did not allow the search: it may need the permission for channels too, which this connection leaves out\. list_chats finds a chat/);
+  // Microsoft's own words to a token without the permission for channels.
+  const denied = { 'POST /search/query': () => graphError(403, 'Forbidden', 'Access to ChatMessage in Graph API requires the following permissions: Chat.Read or Chat.ReadWrite, ChannelMessage.Read.All.') };
+  assert.match(
+    (await setup(denied, { parts: { teams: 'chats' } }).fails('search_messages', { query: 'x' })).error,
+    /^Microsoft 365 searches Teams messages only for a connection that covers channels too, and this one covers chats: connect it again with chats and channels to search\. .*list_chat_messages reads it \(HTTP 403\)/,
+  );
   assert.match((await setup(denied).fails('search_messages', { query: 'x' })).error, /^Microsoft 365 did not allow it/);
+});
+
+test('a connection for chats alone never shows a channel\'s message, though the company\'s approval lets its token search them', async () => {
+  const hit = (id, team) => ({ resource: { id, chatId: team ? CHANNEL : CHAT, channelIdentity: team ? { teamId: TEAM, channelId: CHANNEL } : { channelId: CHAT } }, summary: id });
+  const search = (all) => ({
+    'POST /search/query': (request) => {
+      const { from, size } = request.json.requests[0];
+      const hits = all.slice(from, from + size);
+      return { value: [{ hitsContainers: [{ hits, total: hits.length, moreResultsAvailable: from + size < all.length }] }] };
+    },
+  });
+  const chats = { parts: { teams: 'chats' } };
+  const asked = (fetch) => fetch.calls.map((call) => call.json.requests[0].from);
+
+  const mixed = [hit('c1', true), hit('1'), hit('c2', true), hit('2'), hit('3')];
+  const one = setup(search(mixed), chats);
+  const first = await one.ok('search_messages', { query: 'x', max_results: 3 });
+  assert.deepEqual(first.messages, [{ id: '1', chatId: CHAT, text: '1' }], 'nothing of the channel, not its ids either');
+  const second = await one.ok('search_messages', { query: 'x', cursor: first.nextCursor });
+  assert.deepEqual([second.messages.map((message) => message.id), second.nextCursor, asked(one.fetch)], [['2', '3'], undefined, [0, 3]]);
+  assert.equal((await setup(search(mixed)).ok('search_messages', { query: 'x' })).messages.length, 5, 'with the channels, all of them');
+
+  // Pages with channels only are passed over, a few at a time.
+  const far = setup(search([...Array.from({ length: 4 }, (_, index) => hit('c' + index, true)), hit('9')]), chats);
+  assert.deepEqual([(await far.ok('search_messages', { query: 'x', max_results: 2 })).messages.map((message) => message.id), asked(far.fetch)], [['9'], [0, 2, 4]]);
+  const farther = setup(search([...Array.from({ length: 5 }, (_, index) => hit('c' + index, true)), hit('9')]), chats);
+  const none = await farther.ok('search_messages', { query: 'x', max_results: 1 });
+  assert.deepEqual([none.messages, asked(farther.fetch)], [[], [0, 1, 2, 3]]);
+  assert.deepEqual((await farther.ok('search_messages', { query: 'x', cursor: none.nextCursor })).messages.map((message) => message.id), ['9']);
+});
+
+test('a page of a search that is cut short goes on at the right message, the channels\' ones between them left out', async () => {
+  const long = 'ü'.repeat(500);
+  const all = Array.from({ length: 50 }, (_, index) => ({
+    resource: { id: String(index), chatId: CHAT, subject: long, webLink: 'https://teams.microsoft.com/l/message/' + 'x'.repeat(1500), channelIdentity: index % 2 ? { teamId: TEAM, channelId: CHANNEL } : { channelId: CHAT } }, summary: long,
+  }));
+  const { ok } = setup({ 'POST /search/query': (request) => { const { from, size } = request.json.requests[0]; return { value: [{ hitsContainers: [{ hits: all.slice(from, from + size), moreResultsAvailable: from + size < all.length }] }] }; } }, { parts: { teams: 'chats' } });
+  const seen = [];
+  let cursor;
+  let cut = 0;
+  do {
+    const page = await ok('search_messages', { query: 'x', max_results: 50, ...(cursor ? { cursor } : {}) });
+    seen.push(...page.messages.map((message) => message.id));
+    if (page.truncated) cut += 1;
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(seen, all.filter((_, index) => index % 2 === 0).map((one) => one.resource.id), 'each once, in order');
+  assert.ok(cut > 0, 'a page was cut');
 });
 
 test('send_chat_message sends the text as people wrote it, once', async () => {
@@ -104,6 +155,32 @@ test('send_chat_message sends the text as people wrote it, once', async () => {
   assert.deepEqual(await ok('send_chat_message', { chat_id: CHAT, text: 'Hi all,\nthe plan: https://example.com/a?b=1&c=2, <3' }), { sent: true, chatId: CHAT, messageId: '1766600000000', createdDateTime: '2026-12-24T09:00:00Z' });
   assert.deepEqual(sent(), [`POST ${MESSAGES}`]);
   assert.deepEqual(fetch.calls[0].json, { body: { contentType: 'html', content: 'Hi all,<br>the plan: <a href="https://example.com/a?b=1&amp;c=2">https://example.com/a?b=1&amp;c=2</a>, &lt;3' } });
+});
+
+test('the chat tools take the id of a chat, never of a channel', async () => {
+  const old = '19:09fc54a3141a45d0bc769cf506d2e079@thread.skype';
+  const notAChat = () => graphError(400, 'BadRequest', 'Call made for a thread which is not a ChatThread.');
+  const calls = (id) => [['list_chat_messages', { chat_id: id }], ['send_chat_message', { chat_id: id, text: 'Hello' }]];
+
+  // Graph would answer both, and post in the channel, for a token the company has approved for channels.
+  for (const [parts, way] of [[{ teams: 'all' }, 'list_channel_messages and send_channel_message take it, with the team_id of its team'], [{ teams: 'chats' }, 'connect again with chats and channels to read and write in it']]) {
+    const { fails, sent } = setup({ [`GET /chats/${old}`]: notAChat }, { parts });
+    for (const [tool, args] of [...calls(CHANNEL), ...calls(CHANNEL.replace('tacv2', 'TacV2'))]) {
+      assert.equal((await fails(tool, args)).error, `This is the id of a Teams channel, not of a chat: ${way}. Nothing was sent to Microsoft 365.`);
+    }
+    assert.deepEqual(sent(), []);
+    for (const [tool, args] of calls(old)) {
+      assert.ok((await fails(tool, args)).error.startsWith(`This is the id of a Teams channel, not of a chat: ${way} (HTTP 400)`));
+    }
+    assert.deepEqual(sent(), [`GET /chats/${old}`, `GET /chats/${old}`], 'Teams is asked which of the two an old id is, and nothing else');
+  }
+
+  // A group chat from Teams' first years has such an id too.
+  const chat = setup({ [`GET /chats/${old}`]: { id: old }, [`GET /chats/${old}/messages`]: { value: [] }, [`POST /chats/${old}/messages`]: () => jsonResponse(201, { id: '1766600000003' }) }, { parts: { teams: 'chats' } });
+  const [[list, one], [send, message]] = calls(old);
+  assert.deepEqual([await chat.ok(list, one), (await chat.ok(send, message)).sent], [{ messages: [] }, true]);
+  assert.deepEqual(chat.sent(), [`GET /chats/${old}`, `GET /chats/${old}/messages`, `GET /chats/${old}`, `POST /chats/${old}/messages`]);
+  assert.deepEqual(chat.fetch.calls[0].query, { $select: 'id' });
 });
 
 test('list_channels lists the teams, then the channels of one', async () => {

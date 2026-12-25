@@ -22,7 +22,7 @@ Microsoft has MCP servers of its own for Microsoft 365, [Work IQ](https://learn.
 | `files` | `MICROSOFT_365_FILES` | no | `own`: the files in the person's own OneDrive. `all`: every file they can open in OneDrive and SharePoint. |
 | `teams` | `MICROSOFT_365_TEAMS` | no | `chats`: their Teams chats. `all`: their chats and the channels of their teams. |
 
-The last four name the parts the person chose when signing in, and a part left out stays out: its tools stop before anything is sent, even when the token would allow more. With none of the four set, every part is on and the token's permissions decide.
+The last four name the parts the person chose when signing in, and a part left out stays out: its tools stop before anything is sent, even when the token would allow more, and it often does: Microsoft puts every permission the company has approved for the app into the token, not only those of this sign-in. With none of the four set, every part is on and the token's permissions decide.
 
 ### Permissions, part by part
 
@@ -33,7 +33,7 @@ Ask for the permissions of the parts you use and no others. All of them are dele
 | Every connection | `User.Read`, and `offline_access` for a host that refreshes the token | The person |
 | `mail`: `on` | `Mail.ReadWrite`, `Mail.Send` | An administrator, in most companies |
 | `calendar`: `on` | `Calendars.ReadWrite` | An administrator, in most companies |
-| `files`: `own` | `Files.ReadWrite` | The person |
+| `files`: `own` | `Files.ReadWrite` | The person, or an administrator when the app is another company's and its publisher is not verified |
 | `files`: `all` | `Files.ReadWrite.All` | An administrator, in most companies |
 | `teams`: `chats` | `Chat.Read`, `ChatMessage.Send` | An administrator, in most companies |
 | `teams`: `all` | those two, `Team.ReadBasic.All`, `Channel.ReadBasic.All`, `ChannelMessage.Read.All`, `ChannelMessage.Send` | An administrator, in every company |
@@ -83,7 +83,7 @@ A token already given out keeps working until it expires, about an hour later.
 | `upload_file` | create | Saves a new file from a public https URL (up to 50 MB) or from text. It never replaces one: `if_exists` decides between stopping and another name. |
 | `list_chats` | read | The person's Teams chats, newest first, with their members and last message, found by a colleague's name or the topic. |
 | `list_chat_messages` | read | The messages of one chat, newest first, with their files and what they quote. |
-| `search_messages` | read | Teams messages by words, sender or date, in chats and channels, with the place each one is in. |
+| `search_messages` | read | Teams messages by words, sender or date, in chats and channels, with the place each one is in. Microsoft allows it only with the permissions for both. |
 | `send_chat_message` | create | Sends a message to a chat as the person. |
 | `list_channels` | read | The teams the person is in, or the channels of one of them. |
 | `list_channel_messages` | read | The posts of a channel, those with the latest activity first, with their newest replies, or all replies of one post. |
@@ -97,4 +97,5 @@ A token already given out keeps working until it expires, about an hour later.
 - A Teams link cannot be taken away from a meeting once it has one, and the text of a Teams meeting cannot be changed here, since it holds the link to join.
 - Files are read as text up to 50 MB; of a large Office file only the parts with words are downloaded, each of them up to 24 MB unpacked, and of a text file the first 4 MB are read. Text past 10,000,000 characters is left out. PDFs, pictures, files with a password and Office files from before 2007 (`.doc`, `.xls`, `.ppt`) are not read as text. Attachments and files reach the host as files only where it takes them.
 - `list_chats` looks for a name or a topic among the 150 chats with the newest messages. Teams' own notices in a chat (someone joined, a call ended) are left out of its messages.
+- The chat tools take the id of a chat only. Microsoft takes a channel's id there too, but a channel needs `MICROSOFT_365_TEAMS` set to `all`, and has tools of its own.
 - Microsoft Graph limits how often an app may ask, per person and per company. Such an answer comes back with `retryAfter`; nothing is retried. A write with an unclear outcome comes back as unknown, with the read tool to check.

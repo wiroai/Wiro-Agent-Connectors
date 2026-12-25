@@ -25,6 +25,27 @@ const CHANNEL_ID: Schema = { type: 'string', pattern: THREAD, description: 'The 
 const TEXT: Schema = { type: 'string', minLength: 1, maxLength: 20_000, pattern: '\\S', description: 'The message as plain text; line breaks are kept and links work.' };
 const CURSOR: Schema = { type: 'string', description: 'nextCursor from the previous result.' };
 
+/** A channel's id as Teams makes it. */
+const CHANNEL_THREAD = /@thread\.tacv2$/i;
+/** An id from Teams' first years: a channel's, or a group chat's. */
+const OLD_THREAD = /@thread\.skype$/i;
+
+/**
+ * The messages of a chat. Microsoft takes a channel's id here too, even to
+ * post in the channel, but a channel is not a chat: a connection may leave the
+ * channels out, and the channel tools have permissions of their own.
+ */
+async function chatMessages(h: ToolHelpers, id: string): Promise<string> {
+  const isChannel = 'This is the id of a Teams channel, not of a chat: '
+    + (requirePart(h, 'teams') === 'all'
+      ? 'list_channel_messages and send_channel_message take it, with the team_id of its team'
+      : 'connect again with chats and channels to read and write in it');
+  if (CHANNEL_THREAD.test(id)) throw new ToolFailure(`${isChannel}. Nothing was sent to Microsoft 365.`);
+  // Only Teams knows which of the two an old id is: it answers 400 for a channel.
+  if (OLD_THREAD.test(id)) await graph(h, { path: `${graphPath('chats', id)}?${queryText({ $select: 'id' })}`, errors: { ...NO_CHAT, 400: isChannel } });
+  return graphPath('chats', id, 'messages');
+}
+
 /** The channels part, which chats alone do not cover. */
 function requireChannels(h: ToolHelpers): void {
   if (requirePart(h, 'teams') !== 'all') {
@@ -35,6 +56,11 @@ function requireChannels(h: ToolHelpers): void {
 /** Who wrote a message: a person, or an app. */
 function sender(from: any): string | undefined {
   return text(from?.user?.displayName ?? from?.application?.displayName ?? from?.device?.displayName ?? from?.emailAddress?.name ?? from?.emailAddress?.address, 200);
+}
+
+/** The team a message was found in, when it is in a channel and not in a chat. */
+function teamOf(message: any): string | undefined {
+  return message?.channelIdentity?.teamId || undefined;
 }
 
 function words(body: any): string {
@@ -178,9 +204,8 @@ export const teamsTools: ToolDefinition[] = [
       additionalProperties: false,
     },
     async run(args: { chat_id: string; max_results: number; cursor?: string }, h) {
-      requirePart(h, 'teams');
       return listPage(h, {
-        path: graphPath('chats', args.chat_id, 'messages'),
+        path: await chatMessages(h, args.chat_id),
         // Teams' own order is by the last change, so a reaction would put an old message first.
         query: queryText({ $top: args.max_results, $orderby: 'createdDateTime desc' }),
         state: h.cursor(args.cursor),
@@ -197,7 +222,8 @@ export const teamsTools: ToolDefinition[] = [
     title: 'Search Teams messages',
     description:
       'Searches the Teams messages the person can see, in chats and channels, best match first: who wrote each, when, a piece of its text, its link, and '
-      + 'the chat or channel it is in. Pass nextCursor back as cursor for more.',
+      + 'the chat or channel it is in. Microsoft may refuse the search to a connection for chats alone: list_chats and list_chat_messages read them '
+      + 'without it. Pass nextCursor back as cursor for more.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -221,16 +247,25 @@ export const teamsTools: ToolDefinition[] = [
         words: args.query,
         max: args.max_results,
         state: h.cursor(args.cursor),
-        // Microsoft's pages name the permissions for both chats and channels, and do not say whether the one for chats is enough.
-        ...(part === 'all' ? {} : { errors: { 403: 'Microsoft 365 did not allow the search: it may need the permission for channels too, which this connection leaves out. list_chats finds a chat by a person\'s name' } }),
+        // Microsoft searches messages for a token that may read chats and channels, and for no other. A company's approval
+        // gives such a token to people who left the channels out too: what is in a channel stays out for them.
+        ...(part === 'all' ? {} : {
+          errors: {
+            403: 'Microsoft 365 searches Teams messages only for a connection that covers channels too, and this one covers chats: connect it again with '
+              + 'chats and channels to search. Without the search, list_chats finds a chat by a person\'s name and list_chat_messages reads it',
+          },
+          keep: (hit) => !teamOf(hit?.resource),
+        }),
         key: 'messages',
         row: (hit) => {
           const message = hit?.resource;
+          const team = teamOf(message);
           return compact({
             id: message?.id,
-            chatId: message?.chatId,
-            teamId: message?.channelIdentity?.teamId,
-            channelId: message?.channelIdentity?.channelId,
+            // Microsoft gives both ids for both: a chat's as its channel too, a channel's as its chat.
+            chatId: team ? undefined : message?.chatId,
+            teamId: team,
+            channelId: team ? message?.channelIdentity?.channelId : undefined,
             createdDateTime: message?.createdDateTime,
             from: sender(message?.from),
             subject: text(message?.subject, 300),
@@ -251,10 +286,9 @@ export const teamsTools: ToolDefinition[] = [
       + 'Sent once; when the outcome is unclear, read the chat before sending again.',
     inputSchema: { type: 'object', properties: { chat_id: CHAT_ID, text: TEXT }, required: ['chat_id', 'text'], additionalProperties: false },
     async run(args: { chat_id: string; text: string }, h) {
-      requirePart(h, 'teams');
       const { data } = await graph(h, {
         method: 'POST',
-        path: graphPath('chats', args.chat_id, 'messages'),
+        path: await chatMessages(h, args.chat_id),
         json: { body: messageBody(args.text) },
         write: true,
         errors: NO_CHAT,
