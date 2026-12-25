@@ -22,7 +22,7 @@ Microsoft has MCP servers of its own for Microsoft 365, [Work IQ](https://learn.
 | `files` | `MICROSOFT_365_FILES` | no | `own`: the files in the person's own OneDrive. `all`: every file they can open in OneDrive and SharePoint. |
 | `teams` | `MICROSOFT_365_TEAMS` | no | `chats`: their Teams chats. `all`: their chats and the channels of their teams. |
 
-The last four name the parts the person chose when signing in, and a part left out stays out: its tools stop before anything is sent, even when the token would allow more. With none of the four set, every part is on and the token's permissions decide.
+The last four name the parts the person chose when signing in, and a part left out stays out: its tools stop before anything is sent, even when the token would allow more, and it often does: Microsoft puts every permission the company has approved for the app into the token, not only those of this sign-in. With none of the four set, every part is on and the token's permissions decide.
 
 ### Permissions, part by part
 
@@ -33,7 +33,7 @@ Ask for the permissions of the parts you use and no others. All of them are dele
 | Every connection | `User.Read`, and `offline_access` for a host that refreshes the token | The person |
 | `mail`: `on` | `Mail.ReadWrite`, `Mail.Send` | An administrator, in most companies |
 | `calendar`: `on` | `Calendars.ReadWrite` | An administrator, in most companies |
-| `files`: `own` | `Files.ReadWrite` | The person |
+| `files`: `own` | `Files.ReadWrite` | The person, or an administrator when the app is another company's and its publisher is not verified |
 | `files`: `all` | `Files.ReadWrite.All` | An administrator, in most companies |
 | `teams`: `chats` | `Chat.Read`, `ChatMessage.Send` | An administrator, in most companies |
 | `teams`: `all` | those two, `Team.ReadBasic.All`, `Channel.ReadBasic.All`, `ChannelMessage.Read.All`, `ChannelMessage.Send` | An administrator, in every company |
@@ -83,7 +83,7 @@ A token already given out keeps working until it expires, about an hour later.
 | `upload_file` | create | Saves a new file from a public https URL (up to 50 MB) or from text. It never replaces one: `if_exists` decides between stopping and another name. |
 | `list_chats` | read | The person's Teams chats, newest first, with their members and last message, found by a colleague's name or the topic. |
 | `list_chat_messages` | read | The messages of one chat, newest first, with their files and what they quote. |
-| `search_messages` | read | Teams messages by words, sender or date, in chats and channels, with the place each one is in. |
+| `search_messages` | read | Teams messages by words, sender or date, in chats and channels, with the place each one is in. Microsoft allows it only with the permissions for both. |
 | `send_chat_message` | create | Sends a message to a chat as the person. |
 | `list_channels` | read | The teams the person is in, or the channels of one of them. |
 | `list_channel_messages` | read | The posts of a channel, those with the latest activity first, with their newest replies, or all replies of one post. |

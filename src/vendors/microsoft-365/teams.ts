@@ -37,6 +37,11 @@ function sender(from: any): string | undefined {
   return text(from?.user?.displayName ?? from?.application?.displayName ?? from?.device?.displayName ?? from?.emailAddress?.name ?? from?.emailAddress?.address, 200);
 }
 
+/** The team a message was found in, when it is in a channel and not in a chat. */
+function teamOf(message: any): string | undefined {
+  return message?.channelIdentity?.teamId || undefined;
+}
+
 function words(body: any): string {
   const content = typeof body?.content === 'string' ? body.content : '';
   return body?.contentType === 'text' ? content.trim() : htmlToText(content);
@@ -197,7 +202,8 @@ export const teamsTools: ToolDefinition[] = [
     title: 'Search Teams messages',
     description:
       'Searches the Teams messages the person can see, in chats and channels, best match first: who wrote each, when, a piece of its text, its link, and '
-      + 'the chat or channel it is in. Pass nextCursor back as cursor for more.',
+      + 'the chat or channel it is in. Microsoft may refuse the search to a connection for chats alone: list_chats and list_chat_messages read them '
+      + 'without it. Pass nextCursor back as cursor for more.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -221,16 +227,25 @@ export const teamsTools: ToolDefinition[] = [
         words: args.query,
         max: args.max_results,
         state: h.cursor(args.cursor),
-        // Microsoft's pages name the permissions for both chats and channels, and do not say whether the one for chats is enough.
-        ...(part === 'all' ? {} : { errors: { 403: 'Microsoft 365 did not allow the search: it may need the permission for channels too, which this connection leaves out. list_chats finds a chat by a person\'s name' } }),
+        // Microsoft searches messages for a token that may read chats and channels, and for no other. A company's approval
+        // gives such a token to people who left the channels out too: what is in a channel stays out for them.
+        ...(part === 'all' ? {} : {
+          errors: {
+            403: 'Microsoft 365 searches Teams messages only for a connection that covers channels too, and this one covers chats: connect it again with '
+              + 'chats and channels to search. Without the search, list_chats finds a chat by a person\'s name and list_chat_messages reads it',
+          },
+          keep: (hit) => !teamOf(hit?.resource),
+        }),
         key: 'messages',
         row: (hit) => {
           const message = hit?.resource;
+          const team = teamOf(message);
           return compact({
             id: message?.id,
-            chatId: message?.chatId,
-            teamId: message?.channelIdentity?.teamId,
-            channelId: message?.channelIdentity?.channelId,
+            // Microsoft gives both ids for both: a chat's as its channel too, a channel's as its chat.
+            chatId: team ? undefined : message?.chatId,
+            teamId: team,
+            channelId: team ? message?.channelIdentity?.channelId : undefined,
             createdDateTime: message?.createdDateTime,
             from: sender(message?.from),
             subject: text(message?.subject, 300),

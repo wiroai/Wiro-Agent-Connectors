@@ -64,6 +64,8 @@ export function text(value: unknown, max: number): string | undefined {
   return typeof value === 'string' && value.trim() ? truncate(value.trim(), max) : undefined;
 }
 
+/** How many pages of a search are looked through for a hit the connection covers. */
+const SEARCH_PAGES = 4;
 const NO_ACCESS = 'Microsoft 365 did not allow it: the connected account may have no access to this item, or the sign-in did not include the permission it needs';
 
 /** One request to Microsoft Graph. Never retried. */
@@ -190,30 +192,40 @@ export async function searchPage(h: ToolHelpers, search: {
   state: Record<string, unknown> | null;
   errors?: ApiRequest['errors'];
   key: string;
+  /** Which hits the connection covers, when its token sees more than that: the others are left out. */
+  keep?(hit: any): boolean;
   row(hit: any): Record<string, unknown>;
 }): Promise<Record<string, unknown>> {
   const words = cursorText(search.state, 'w', '^[^]{1,1000}$') ?? search.words;
   const size = cursorNumber(search.state, 'n', search.max, 1, 100);
-  const from = cursorNumber(search.state, 'f', 0, 0, 100_000);
-  const { data } = await graph(h, {
-    method: 'POST',
-    path: graphPath('search', 'query'),
-    json: { requests: [{ entityTypes: [search.entityType], query: { queryString: words }, from, size }] },
-    // A question sent by POST: it changes nothing.
-    safe: true,
-    ...(search.errors ? { errors: search.errors } : {}),
-  });
-  const found = data?.value?.[0]?.hitsContainers?.[0];
-  const hits: unknown[] = Array.isArray(found?.hits) ? found.hits : [];
-  const resumeAt = (index: number): string => h.makeCursor({ w: words, n: size, f: from + index });
-  return h.page({
-    key: search.key,
-    items: hits.map(search.row),
-    // Of messages, Microsoft counts only those on the page.
-    extra: compact({ total: search.entityType === 'driveItem' ? found?.total : undefined }),
-    resumeAt,
-    ...(found?.moreResultsAvailable === true && hits.length ? { nextPage: resumeAt(hits.length) } : {}),
-  });
+  let from = cursorNumber(search.state, 'f', 0, 0, 100_000);
+  for (let asked = 1; ; asked++) {
+    const { data } = await graph(h, {
+      method: 'POST',
+      path: graphPath('search', 'query'),
+      json: { requests: [{ entityTypes: [search.entityType], query: { queryString: words }, from, size }] },
+      // A question sent by POST: it changes nothing.
+      safe: true,
+      ...(search.errors ? { errors: search.errors } : {}),
+    });
+    const found = data?.value?.[0]?.hitsContainers?.[0];
+    const hits: unknown[] = Array.isArray(found?.hits) ? found.hits : [];
+    const kept = hits.map((hit, index) => ({ hit, at: from + index })).filter(({ hit }) => !search.keep || search.keep(hit));
+    const next = found?.moreResultsAvailable === true && hits.length ? from + hits.length : undefined;
+    if (!kept.length && next !== undefined && asked < SEARCH_PAGES) {
+      from = next;
+      continue;
+    }
+    const cursorAt = (at: number): string => h.makeCursor({ w: words, n: size, f: at });
+    return h.page({
+      key: search.key,
+      items: kept.map(({ hit }) => search.row(hit)),
+      // Of messages, Microsoft counts only those on the page.
+      extra: compact({ total: search.entityType === 'driveItem' ? found?.total : undefined }),
+      resumeAt: (index) => cursorAt(kept[index]!.at),
+      ...(next !== undefined ? { nextPage: cursorAt(next) } : {}),
+    });
+  }
 }
 
 /** The query string of the next page Graph names, or undefined at the end. */

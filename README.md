@@ -839,7 +839,7 @@ Every tool carries honest MCP annotations, derived from what it does: a read too
 | `upload_file` | create | Saves a new file from a public https URL (up to 50 MB) or from text. It never replaces one: `if_exists` decides between stopping and another name. |
 | `list_chats` | read | The person's Teams chats, newest first, with their members and last message, found by a colleague's name or the topic. |
 | `list_chat_messages` | read | The messages of one chat, newest first, with their files and what they quote. |
-| `search_messages` | read | Teams messages by words, sender or date, in chats and channels, with the place each one is in. |
+| `search_messages` | read | Teams messages by words, sender or date, in chats and channels, with the place each one is in. Microsoft allows it only with the permissions for both. |
 | `send_chat_message` | create | Sends a message to a chat as the person. |
 | `list_channels` | read | The teams the person is in, or the channels of one of them. |
 | `list_channel_messages` | read | The posts of a channel, those with the latest activity first, with their newest replies, or all replies of one post. |
