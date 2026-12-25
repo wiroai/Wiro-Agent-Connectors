@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0-rc.1 (2026-12-25)
 
 - `microsoft-365`: a new connector for one person's Microsoft 365 work or school account, through Microsoft Graph. It covers four parts, and a sign-in can take any of them and leave the others out, with the permissions of the parts taken only:
   - Outlook mail: find, read with attachments as text (Word, Excel, PowerPoint, text files, attached messages) or as files, drafts, sending, replies in their conversation, read and unread, and moving to a folder.
