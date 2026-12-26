@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 (2026-12-25)
 
 - `microsoft-365`, `list_files`, after the first file search with a real account (Microsoft switches it on for a new company later than the rest):
   - The pages of a search across SharePoint give every file once, and they end. With an offset Microsoft starts at the first file again and never says that a page is the last, so the second page repeated the first and the list had no end. Files are now asked for from the first one on, and the page is cut out of the answer. A search ends at its first 500 files, the most Microsoft gives, and says so.
