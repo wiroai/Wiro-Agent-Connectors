@@ -303,6 +303,17 @@ test('a search in one\'s own OneDrive goes on when Microsoft fails at one half o
   const search = await setup({ ...ownDrive([], there), [LIST]: broken }, { parts: OWN }).ok('list_files', { query: 'offer' });
   assert.deepEqual(search.files.map((file) => file.name), ['Offer.docx']);
   assert.match(search.note, /^Only the names of 0 files and folders/);
+  // Every page asks again, so any of them says what it had to leave out.
+  for (const [half, note] of [[SEARCH, /^Microsoft's search did not answer/], [LIST, /^Only the names of 0 files and folders/]]) {
+    const drive = ownDrive(['a', 'b', 'c'].map((id) => mine(id, `Offer ${id}.docx`, 1)), [mine('d', 'Letter.docx', 1)]);
+    const answers = drive[half];
+    let down = false;
+    const { ok } = setup({ ...drive, [half]: (request) => (down ? broken : typeof answers === 'function' ? answers(request) : answers) }, { parts: OWN });
+    const first = await ok('list_files', { query: 'offer', max_results: 2 });
+    assert.deepEqual([first.total, first.note], [4, undefined]);
+    down = true;
+    assert.match((await ok('list_files', { cursor: first.nextCursor })).note, note);
+  }
   assert.match((await setup({ [LIST]: broken, [SEARCH]: broken }, { parts: OWN }).fails('list_files', { query: 'offer' })).error, /HTTP 500/);
   assert.match((await setup({ ...ownDrive(there, []), [SEARCH]: broken }, { parts: OWN }).fails('list_files', { query: 'budget' })).error, /HTTP 500/);
 });

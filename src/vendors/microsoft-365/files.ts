@@ -218,12 +218,11 @@ async function searchOwn(h: ToolHelpers, search: FileSearch): Promise<Record<str
   for (const item of [...named, ...hits]) if (!found.has(item?.id)) found.set(item?.id, item);
   // Whether Microsoft finds files that are missing here: not when the whole drive is, as with "*".
   const cut = more && !(all && found.size >= items.length);
-  const first = search.from === 0;
   return pageOf(h, search, [...found.values()], trimItem, {
     total: cut ? undefined : found.size,
     notes: [
-      first && failure && 'Microsoft\'s search did not answer: these have the words in their names, and files with the words only inside them are missing.',
-      first && !all && `Only the names of ${formatNumber(items.length)} files and folders in this OneDrive were looked through. Of the others, this shows what Microsoft's search finds, and it can miss some: a folder shows all that is in it.`,
+      failure && 'Microsoft\'s search did not answer: these have the words in their names, and files with the words only inside them are missing.',
+      !all && `Only the names of ${formatNumber(items.length)} files and folders in this OneDrive were looked through. Of the others, this shows what Microsoft's search finds, and it can miss some: a folder shows all that is in it.`,
       !found.size && all && 'No file or folder in this OneDrive has these words in its name, and Microsoft\'s search found them inside none. It can miss what is inside a file for a while after the file was added or changed.',
       cut && search.from + search.max >= found.size && `Microsoft's search gives its first ${MAX_FOUND} files: narrow it with more words.`,
     ],
