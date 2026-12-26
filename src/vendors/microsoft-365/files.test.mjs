@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { bytesResponse, jsonResponse, textResponse } from '../../../tests/helpers.mjs';
-import { docx, forgedCursor, fx, graphError, pptx, relations, setup, TOKEN, zip } from './testing.mjs';
+import { docx, forgedCursor, fx, GRAPH, graphError, pptx, relations, setup, TOKEN, zip } from './testing.mjs';
 
 // Files in OneDrive and SharePoint: finding them, reading them as text,
 // handing them to the host, and saving new ones.
@@ -32,10 +32,14 @@ const FOUND = ['id', 'name', 'size', 'webUrl', 'lastModifiedDateTime', 'lastModi
 /**
  * Microsoft Search over `total` files, as the real one answered in December 2026. With a `from` above 0 it starts at the first file again,
  * holds the last one back and says that there is more, however far one asks. Asked for fewer files than there are, it does not give the
- * first of its whole list: here the last file moves up.
+ * first of its whole list: here the last file moves up. The first `twice` files come a second time, and count twice.
  */
-function searchOver(total) {
-  const hits = Array.from({ length: total }, (_, index) => ({ hitId: `f${index + 1}`, rank: index + 1, summary: '', resource: { id: `f${index + 1}`, name: `File ${index + 1}.txt`, parentReference: { driveId: 'b!d' } } }));
+function searchOver(files, twice = 0) {
+  const total = files + twice;
+  const hits = Array.from({ length: total }, (_, index) => {
+    const file = index < files ? index + 1 : index - files + 1;
+    return { hitId: `f${file}`, rank: index + 1, summary: '', resource: { id: `f${file}`, name: `File ${file}.txt`, parentReference: { driveId: 'b!d' } } };
+  });
   return ({ json }) => {
     const { from, size } = json.requests[0];
     if (size > 500) return graphError(400, 'BadRequest', 'Max page size should be <= 501.');
@@ -43,6 +47,38 @@ function searchOver(total) {
     const shown = all ? hits : from ? hits.slice(0, Math.min(from + size, total - 1)) : [...hits.slice(0, size - 1), hits[total - 1]];
     return { value: [{ hitsContainers: [{ total, moreResultsAvailable: !all, hits: shown }] }] };
   };
+}
+
+/** Everything in one's own OneDrive, and Microsoft's search of it. */
+const LIST = 'GET /me/drive/root/delta';
+const SEARCH = 'GET /me/drive/root/search(q=@q)';
+
+/** An item of one's own OneDrive, last changed on a day of December 2026. */
+const mine = (id, name, day, more = {}) => ({
+  id, name, lastModifiedDateTime: `2026-12-${String(day).padStart(2, '0')}T08:00:00Z`, parentReference: { driveId: 'b!me' }, file: { mimeType: 'text/plain' }, ...more,
+});
+
+/** Both of them over `there`: Microsoft's search finds only what `finds` says, and gives at most 500 files in one answer. */
+function ownDrive(there, finds) {
+  return {
+    [LIST]: { value: [{ id: 'top', name: 'root', root: {}, folder: {} }, ...there], '@odata.deltaLink': `${GRAPH}/v1.0/me/drive/root/delta?token=end` },
+    [SEARCH]: ({ query }) => {
+      const size = Math.min(Number(query.$top), 500);
+      return { value: finds.slice(0, size), ...(size < finds.length ? { '@odata.nextLink': `${GRAPH}/v1.0/x?$skiptoken=${size}` } : {}) };
+    },
+  };
+}
+
+/** The names of every page of a search, and the last page. */
+async function pagesOf({ ok }, args) {
+  const names = [];
+  let page = await ok('list_files', args);
+  for (let pages = 1; ; pages++) {
+    assert.ok(pages < 40, 'no end');
+    names.push(...page.files.map((file) => file.name));
+    if (!page.nextCursor) return { names, page };
+    page = await ok('list_files', { cursor: page.nextCursor });
+  }
 }
 
 // --- Finding -----------------------------------------------------------------------
@@ -87,49 +123,35 @@ test('list_files opens a folder by its id or its link', async () => {
 test('a search covers everything the person can open', async () => {
   const { fetch, ok } = setup({ 'POST /search/query': fx('file-search.json') });
   const found = await ok('list_files', { query: 'budget filetype:xlsx', max_results: 1 });
-  assert.deepEqual(fetch.calls[0].json, { requests: [{ entityTypes: ['driveItem'], query: { queryString: 'budget filetype:xlsx' }, from: 0, size: 100, fields: FOUND }] });
-  assert.equal(found.total, 41);
+  assert.deepEqual(fetch.calls[0].json, { requests: [{ entityTypes: ['driveItem'], query: { queryString: 'budget filetype:xlsx' }, from: 0, size: 500, fields: FOUND }] });
+  assert.deepEqual([found.total, found.nextCursor, found.note], [1, undefined, undefined]);
   assert.deepEqual(found.files, [{
     id: BOOK, name: 'Budget 2027.xlsx', kind: 'file', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', size: 20314, modifiedTime: '2026-12-22T10:15:00Z', modifiedBy: 'Alex Wilber', webUrl: 'https://example.sharepoint.com/sites/finance/Shared%20Documents/Budget%202027.xlsx', summary: 'The budget for 2027 & the plan',
   }]);
-  await ok('list_files', { cursor: found.nextCursor });
-  assert.deepEqual(fetch.calls[1].json.requests[0], { entityTypes: ['driveItem'], query: { queryString: 'budget filetype:xlsx' }, from: 0, size: 100, fields: FOUND });
 });
 
 test('the pages of a search give every file once, and end', async () => {
-  for (const [total, max] of [[7, 3], [6, 3], [5, 1], [3, 25], [100, 50], [430, 100]]) {
-    const { fetch, ok } = setup({ 'POST /search/query': searchOver(total) });
-    const names = [];
-    let page = await ok('list_files', { query: 'file', max_results: max });
-    for (let pages = 1; ; pages++) {
-      assert.ok(pages <= total, `${total} files, ${max} a page: no end`);
-      assert.equal(page.total, total);
-      assert.equal(page.note, undefined);
-      names.push(...page.files.map((file) => file.name));
-      if (!page.nextCursor) break;
-      page = await ok('list_files', { cursor: page.nextCursor });
-    }
-    if (total <= 100) assert.deepEqual(names, Array.from({ length: total }, (_, index) => `File ${index + 1}.txt`));
-    assert.equal(names.length, total);
-    assert.ok(fetch.calls.every((call) => call.json.requests[0].from === 0));
+  for (const [files, max, twice] of [[7, 3], [6, 3], [5, 1], [3, 25], [100, 50], [250, 100], [430, 25], [2, 1, 1], [90, 40, 60], [490, 100, 10]]) {
+    const one = setup({ 'POST /search/query': searchOver(files, twice) });
+    const { names, page } = await pagesOf(one, { query: 'file', max_results: max });
+    const label = `${files} files, ${twice ?? 0} of them twice, ${max} a page`;
+    assert.deepEqual(names, Array.from({ length: files }, (_, index) => `File ${index + 1}.txt`), label);
+    assert.deepEqual([page.total, page.note], [files, undefined], label);
+    // Always the whole answer, and of one size: another size gives another order.
+    const asked = { entityTypes: ['driveItem'], query: { queryString: 'file' }, from: 0, size: 500, fields: FOUND };
+    for (const call of one.fetch.calls) assert.deepEqual(call.json.requests, [asked], label);
   }
 });
 
 test('a search ends at 500 files and says so', async () => {
-  const { fetch, ok } = setup({ 'POST /search/query': searchOver(1200) });
-  let page = await ok('list_files', { query: 'file', max_results: 100 });
-  let shown = page.files.length;
-  for (let pages = 1; page.nextCursor; pages++) {
-    assert.equal(page.note, undefined);
-    assert.ok(pages < 50, 'no end');
-    page = await ok('list_files', { cursor: page.nextCursor });
-    shown += page.files.length;
-  }
-  assert.deepEqual([shown, page.total], [500, 1200]);
+  const one = setup({ 'POST /search/query': searchOver(1200) });
+  const first = await one.ok('list_files', { query: 'file', max_results: 100 });
+  assert.deepEqual([first.files.length, first.total, first.note], [100, 1200, undefined]);
+  const { names, page } = await pagesOf(one, { cursor: first.nextCursor });
+  assert.deepEqual([names.length, page.total], [400, 1200]);
   assert.match(page.note, /^A search shows its first 500 files: narrow it/);
-  assert.deepEqual(fetch.calls.map((call) => call.json.requests[0].size), [100, 500, 500, 500, 500]);
-  // A cursor past that end asks for no more than Microsoft gives.
-  const past = await ok('list_files', { cursor: forgedCursor('list_files', { w: 'file', n: 100, f: 900 }) });
+  // A cursor past that end.
+  const past = await one.ok('list_files', { cursor: forgedCursor('list_files', { w: 'file', n: 100, f: 900 }) });
   assert.deepEqual([past.files, past.nextCursor], [[], undefined]);
 });
 
@@ -143,12 +165,13 @@ test('a folder that a search finds is shown as a folder', async () => {
 });
 
 test('a connection to one\'s own OneDrive searches and opens nothing else', async () => {
-  const { fetch, sent, ok } = setup({ 'GET /me/drive/root/search(q=@q)': { value: [] }, 'GET /me/drive/items/i1/children': { value: [] } }, { parts: OWN });
+  const { fetch, sent, ok } = setup({ ...ownDrive([], []), 'GET /me/drive/items/i1/children': { value: [] } }, { parts: OWN });
   await ok('list_files', { query: 'O\'Neil offers/2027' });
-  assert.equal(fetch.calls[0].query['@q'], '\'O\'\'Neil offers/2027\'');
+  assert.deepEqual(sent(), [LIST, SEARCH]);
+  assert.equal(fetch.calls[1].query['@q'], '\'O\'\'Neil offers/2027\'');
   // Whatever drive an id names, it is looked up in the person's own.
   await ok('list_files', { folder_id: 'b!someone-else/i1' });
-  assert.equal(sent()[1], 'GET /me/drive/items/i1/children');
+  assert.equal(sent()[2], 'GET /me/drive/items/i1/children');
 
   // A link leads anywhere: the drive behind it must be their own.
   const other = setup({ [`GET ${SHARED}`]: fx('drive-item.json'), 'GET /me/drive': { id: 'b!mine' } }, { parts: OWN });
@@ -161,28 +184,25 @@ test('a connection to one\'s own OneDrive searches and opens nothing else', asyn
 });
 
 test('the words of a search in one\'s own OneDrive go as they are typed, on every page', async () => {
-  const search = 'GET /me/drive/root/search(q=@q)';
-  const next = 'https://graph.microsoft.com/v1.0/me/drive/root/search(q=@q)?@q=%27R%26D%20%2520%3F%20bud*%20%3E%201%20Ç%27&$top=2&$skiptoken=s!2';
-  const { fetch, ok } = setup({ [search]: (request) => (request.query.$skiptoken ? { value: [] } : { value: [fx('drive-item.json')], '@odata.nextLink': next }) }, { parts: OWN });
+  const { fetch, sent, ok } = setup(ownDrive([], [mine('i1', 'a.txt', 1), mine('i2', 'b.txt', 1), mine('i3', 'c.txt', 1)]), { parts: OWN });
   // In the path Microsoft takes these for an attack: * ? < > and more.
   const page = await ok('list_files', { query: 'R&D %20? bud* > 1 Ç', max_results: 2 });
-  assert.equal(page.files.length, 1);
-  await ok('list_files', { cursor: page.nextCursor });
-  assert.deepEqual(fetch.calls.map((call) => [call.path, call.query['@q'], call.query.$top, call.query.$skiptoken]), [
-    ['/v1.0/me/drive/root/search(q=@q)', '\'R&D %20? bud* > 1 Ç\'', '2', undefined],
-    ['/v1.0/me/drive/root/search(q=@q)', '\'R&D %20? bud* > 1 Ç\'', '2', 's!2'],
-  ]);
+  assert.deepEqual([page.files.length, page.total], [2, 3]);
+  const last = await ok('list_files', { cursor: page.nextCursor });
+  assert.deepEqual([last.files.map((file) => file.name), last.nextCursor], [['c.txt'], undefined]);
+  assert.deepEqual(sent(), [LIST, SEARCH, LIST, SEARCH]);
+  for (const call of [fetch.calls[1], fetch.calls[3]]) assert.deepEqual([call.query['@q'], call.query.$top], ['\'R&D %20? bud* > 1 Ç\'', '500']);
 });
 
 test('a search in one\'s own OneDrive refuses the terms it does not know', async () => {
   // Microsoft finds nothing with them there, and says nothing: "you have no Excel files" would be wrong.
-  const { sent, ok, fails } = setup({ 'GET /me/drive/root/search(q=@q)': { value: [] } }, { parts: OWN });
+  const { sent, ok, fails } = setup(ownDrive([], []), { parts: OWN });
   for (const query of ['budget filetype:xlsx', 'FileType:pdf', 'LastModifiedTime>2026-12-01', '(author:"Alex Wilber")', '-filename:draft', 'size>=100']) {
     assert.match((await fails('list_files', { query })).error, /^This connection covers the person's own OneDrive alone, and a search there takes plain words/, query);
   }
   assert.deepEqual(sent(), []);
   for (const query of ['budget xlsx', 'Re: budget', 'meeting 10:30', 'size: XL', 'coauthor:x', 'a>b']) await ok('list_files', { query });
-  assert.equal(sent().length, 6);
+  assert.equal(sent().filter((request) => request === SEARCH).length, 6);
   // Across SharePoint they are Microsoft's own language.
   await setup({ 'POST /search/query': fx('file-search.json') }).ok('list_files', { query: 'budget filetype:xlsx' });
 });
@@ -192,9 +212,110 @@ test('an empty search says that a new file may be missing from it', async () => 
   const across = await setup({ 'POST /search/query': none }).ok('list_files', { query: 'offer' });
   assert.deepEqual([across.files, across.total], [[], 0]);
   assert.match(across.note, /^The search found nothing\. It can miss a file for a while/);
-  const own = setup({ 'GET /me/drive/root/search(q=@q)': { value: [] }, 'GET /me/drive/root/children': { value: [] } }, { parts: OWN });
-  assert.match((await own.ok('list_files', { query: 'offer' })).note, /^The search found nothing/);
+  const own = setup({ ...ownDrive([mine('i1', 'Budget.xlsx', 1)], []), 'GET /me/drive/root/children': { value: [] } }, { parts: OWN });
+  assert.match((await own.ok('list_files', { query: 'offer' })).note, /^No file or folder in this OneDrive has these words in its name, and Microsoft's search found them inside none\./);
   assert.equal((await own.ok('list_files')).note, undefined, 'an empty folder is empty');
+});
+
+test('a search in one\'s own OneDrive finds every name, whatever Microsoft\'s search misses', async () => {
+  // The real one gave 2 files of 12 for hours, and nothing at all of another person's.
+  const there = [
+    mine('i1', 'teklif.docx', 3), mine('i2', 'Teklifler', 9, { file: undefined, folder: { childCount: 4 } }), mine('i3', 'Bütçe 2027.xlsx', 5), mine('i4', 'IŞIL notu.txt', 7),
+    mine('i5', 'gone.txt', 8), { id: 'i5', deleted: { state: 'deleted' } }, mine('i6', 'old name.txt', 1), mine('i6', 'new name.txt', 2),
+  ];
+  const { fetch, ok } = setup(ownDrive(there, []), { parts: OWN });
+  const names = async (query) => (await ok('list_files', { query })).files.map((file) => file.name);
+  assert.deepEqual(await names('teklif'), ['Teklifler', 'teklif.docx'], 'the last changed first');
+  assert.deepEqual(await names('TEKLIF.DOCX'), ['teklif.docx']);
+  assert.deepEqual(await names('xlsx butce'), ['Bütçe 2027.xlsx']);
+  assert.deepEqual(await names('"ışıl notu"'), ['IŞIL notu.txt']);
+  assert.deepEqual(await names('tek* AND docx'), ['teklif.docx']);
+  assert.deepEqual(await names('budget OR notu OR bütçe-2027'), ['IŞIL notu.txt', 'Bütçe 2027.xlsx']);
+  assert.deepEqual([await names('gone'), await names('old'), await names('new')], [[], [], ['new name.txt']], 'an item\'s last state counts');
+  assert.deepEqual(await names('*'), ['Teklifler', 'IŞIL notu.txt', 'Bütçe 2027.xlsx', 'teklif.docx', 'new name.txt']);
+  assert.deepEqual(await names('#!'), []);
+  assert.deepEqual((await ok('list_files', { query: 'teklifler' })).files, [{ id: 'b!me/i2', name: 'Teklifler', kind: 'folder', childCount: 4, modifiedTime: '2026-12-09T08:00:00Z' }]);
+  assert.deepEqual([fetch.calls[0].query.$top, fetch.calls[0].query.token], ['1000', undefined]);
+});
+
+test('names come first, then what Microsoft finds inside the files, each file once', async () => {
+  for (const [named, inside, max] of [[0, 7, 3], [1, 0, 1], [2, 5, 3], [3, 3, 3], [3, 4, 1], [6, 2, 4], [40, 30, 25], [130, 260, 100]]) {
+    const there = Array.from({ length: named + inside }, (_, index) => mine(`i${index}`, index < named ? `Offer ${index}.txt` : `Letter ${index}.txt`, 28 - (index % 28)));
+    // Microsoft finds the files with the word inside, and between them some of the others, which came before.
+    const finds = there.filter((_, index) => index >= named || index % 2 === 0).sort((a, b) => a.name.localeCompare(b.name));
+    const { names, page } = await pagesOf(setup(ownDrive(there, finds), { parts: OWN }), { query: 'offer', max_results: max });
+    const label = `${named} names, ${inside} inside, ${max} a page`;
+    assert.deepEqual([...names].sort(), there.map((item) => item.name).sort(), label);
+    assert.equal(page.total, there.length, label);
+    assert.ok(names.slice(0, named).every((name) => name.startsWith('Offer')), label);
+    assert.equal(page.note, undefined, label);
+  }
+});
+
+test('of a large OneDrive, a search looks through the first names and the new ones, and says so', async () => {
+  const listed = ({ query }) => {
+    // Asked with a time, Microsoft lists what changed since then; without one, everything, the oldest first.
+    if (query.token?.startsWith('2026-')) return { value: [mine('i8', 'Offer new.txt', 20), mine('i1', 'Offer 1 again.txt', 19)], '@odata.deltaLink': `${GRAPH}/v1.0/x?token=end` };
+    const page = Number(query.token ?? 0);
+    return { value: [mine(`i${page}`, `Offer ${page}.txt`, 2 + page)], '@odata.nextLink': `${GRAPH}/v1.0/me/drive/root/delta?$top=1000&token=${page + 1}` };
+  };
+  // A file whose name was not looked through is shown when Microsoft finds it.
+  const finds = [mine('i1', 'Offer 1.txt', 3), mine('i7', 'Offer 7.txt', 9), mine('i9', 'Letter.txt', 1)];
+  const { fetch, ok } = setup({ ...ownDrive([], finds), [LIST]: listed }, { parts: OWN, now: '2026-12-25T10:00:00Z' });
+  const found = await ok('list_files', { query: 'offer' });
+  assert.deepEqual(found.files.map((file) => file.name), ['Offer new.txt', 'Offer 1 again.txt', 'Offer 0.txt', 'Offer 7.txt', 'Letter.txt']);
+  assert.match(found.note, /^Only the names of 3 files and folders in this OneDrive were looked through\./);
+  const lists = fetch.calls.filter((call) => call.path.endsWith('/delta'));
+  assert.deepEqual(lists.map((call) => call.query.token?.slice(0, 10)), [undefined, '1', '2026-11-25']);
+});
+
+test('when Microsoft lists slowly, a search in one\'s own OneDrive stops looking for names in time', async () => {
+  const one = setup({
+    ...ownDrive([], [mine('i9', 'Letter.txt', 1)]),
+    [LIST]: () => {
+      one.advance(13_000);
+      return { value: [mine('i1', 'Offer.txt', 2)], '@odata.nextLink': `${GRAPH}/v1.0/me/drive/root/delta?token=1` };
+    },
+  }, { parts: OWN });
+  const found = await one.ok('list_files', { query: 'offer' });
+  assert.deepEqual(found.files.map((file) => file.name), ['Offer.txt', 'Letter.txt']);
+  assert.match(found.note, /^Only the names of 1 files and folders/);
+  assert.deepEqual(one.sent(), [LIST, SEARCH]);
+});
+
+test('a search in one\'s own OneDrive says when Microsoft finds more than it gives', async () => {
+  const finds = Array.from({ length: 700 }, (_, index) => mine(`i${index}`, `Letter ${index}.txt`, 1));
+  const { names, page } = await pagesOf(setup(ownDrive([mine('a', 'Offer.docx', 1), ...finds], finds), { parts: OWN }), { query: 'offer', max_results: 100 });
+  assert.deepEqual([names.length, new Set(names).size, names[0], page.total], [501, 501, 'Offer.docx', undefined]);
+  assert.match(page.note, /^Microsoft's search gives its first 500 files: narrow it with more words\.$/);
+  // "*" is everything there is: nothing is left to narrow.
+  const all = await pagesOf(setup(ownDrive(finds, finds), { parts: OWN }), { query: '*', max_results: 100 });
+  assert.deepEqual([all.names.length, new Set(all.names).size, all.page.total, all.page.note], [700, 700, 700, undefined]);
+});
+
+test('a search in one\'s own OneDrive goes on when Microsoft fails at one half of it', async () => {
+  const broken = graphError(500, 'generalException', 'General exception while processing');
+  const there = [mine('i1', 'Offer.docx', 1)];
+  // Microsoft's search answers a new company with this for its first hours.
+  const names = await setup({ ...ownDrive(there, []), [SEARCH]: broken }, { parts: OWN }).ok('list_files', { query: 'offer' });
+  assert.deepEqual(names.files.map((file) => file.name), ['Offer.docx']);
+  assert.match(names.note, /^Microsoft's search did not answer/);
+  const search = await setup({ ...ownDrive([], there), [LIST]: broken }, { parts: OWN }).ok('list_files', { query: 'offer' });
+  assert.deepEqual(search.files.map((file) => file.name), ['Offer.docx']);
+  assert.match(search.note, /^Only the names of 0 files and folders/);
+  // Every page asks again, so any of them says what it had to leave out.
+  for (const [half, note] of [[SEARCH, /^Microsoft's search did not answer/], [LIST, /^Only the names of 0 files and folders/]]) {
+    const drive = ownDrive(['a', 'b', 'c'].map((id) => mine(id, `Offer ${id}.docx`, 1)), [mine('d', 'Letter.docx', 1)]);
+    const answers = drive[half];
+    let down = false;
+    const { ok } = setup({ ...drive, [half]: (request) => (down ? broken : typeof answers === 'function' ? answers(request) : answers) }, { parts: OWN });
+    const first = await ok('list_files', { query: 'offer', max_results: 2 });
+    assert.deepEqual([first.total, first.note], [4, undefined]);
+    down = true;
+    assert.match((await ok('list_files', { cursor: first.nextCursor })).note, note);
+  }
+  assert.match((await setup({ [LIST]: broken, [SEARCH]: broken }, { parts: OWN }).fails('list_files', { query: 'offer' })).error, /HTTP 500/);
+  assert.match((await setup({ ...ownDrive(there, []), [SEARCH]: broken }, { parts: OWN }).fails('list_files', { query: 'budget' })).error, /HTTP 500/);
 });
 
 // --- Reading ------------------------------------------------------------------------

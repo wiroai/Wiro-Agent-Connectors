@@ -28,7 +28,8 @@ export function graphError(status, code, message, headers = {}) {
  */
 export function setup(routes = {}, { parts = EVERYTHING, files, now, signal } = {}) {
   const { module, context } = loadModuleFor(import.meta.url);
-  if (now) controlClock(context)(Date.parse(now) - Date.now());
+  const advance = controlClock(context);
+  if (now) advance(Date.parse(now) - Date.now());
   const fetch = fakeFetch((request) => {
     const inGraph = request.origin === GRAPH && request.path.startsWith('/v1.0/');
     const key = `${request.method} ${inGraph ? decodeURIComponent(request.path.slice('/v1.0'.length)) : request.origin + request.path}`;
@@ -43,6 +44,8 @@ export function setup(routes = {}, { parts = EVERYTHING, files, now, signal } = 
     fetch,
     ctx,
     logs,
+    /** Moves the module's clock on by so many milliseconds. */
+    advance,
     /** Calls a tool and returns its payload with isError and the files handed back. */
     async call(name, args = {}) {
       const { payload, isError, text, files: handed } = await callTool(module, name, args, ctx);

@@ -66,12 +66,6 @@ export function text(value: unknown, max: number): string | undefined {
 
 /** How many pages of a search are looked through for a hit the connection covers. */
 const SEARCH_PAGES = 4;
-/**
- * How many files a search asks for: the least of these that reaches the end of the page. Only answers of one size have the files in one
- * order, and Microsoft refuses more than the last.
- */
-const FILES_ASKED = [100, 500] as const;
-const MAX_FOUND_FILES = FILES_ASKED[1];
 const NO_ACCESS = 'Microsoft 365 did not allow it: the connected account may have no access to this item, or the sign-in did not include the permission it needs';
 
 /** One request to Microsoft Graph. Never retried. */
@@ -187,17 +181,46 @@ export async function listPage(h: ToolHelpers, list: ListRequest): Promise<Recor
   });
 }
 
-/**
- * A page of Microsoft Search: files or messages, across everything the person
- * can open, by relevance. `max` hits a page; the cursor keeps the words.
- */
-export async function searchPage(h: ToolHelpers, search: {
+/** One answer of Microsoft Search: files or messages across everything the person can open, by relevance. */
+export async function searchHits(h: ToolHelpers, search: {
   entityType: 'driveItem' | 'chatMessage';
+  words: string;
+  from: number;
+  size: number;
+  /** What to ask of each hit, where Microsoft's own choice leaves something out. */
+  fields?: string[];
+  errors?: ApiRequest['errors'];
+}): Promise<{ hits: any[]; total?: number; more: boolean }> {
+  const { data } = await graph(h, {
+    method: 'POST',
+    path: graphPath('search', 'query'),
+    json: {
+      requests: [{
+        entityTypes: [search.entityType],
+        query: { queryString: search.words },
+        from: search.from,
+        size: search.size,
+        ...(search.fields ? { fields: search.fields } : {}),
+      }],
+    },
+    // A question sent by POST: it changes nothing.
+    safe: true,
+    ...(search.errors ? { errors: search.errors } : {}),
+  });
+  const found = data?.value?.[0]?.hitsContainers?.[0];
+  return {
+    hits: Array.isArray(found?.hits) ? found.hits : [],
+    // Of messages, Microsoft may count only those on the page.
+    ...(typeof found?.total === 'number' ? { total: found.total } : {}),
+    more: found?.moreResultsAvailable === true,
+  };
+}
+
+/** A page of the messages Microsoft Search finds. `max` hits a page; the cursor keeps the words. */
+export async function searchPage(h: ToolHelpers, search: {
   words: string;
   max: number;
   state: Record<string, unknown> | null;
-  /** What to ask of each hit, where Microsoft's own choice leaves something out. */
-  fields?: string[];
   errors?: ApiRequest['errors'];
   key: string;
   /** Which hits the connection covers, when its token sees more than that: the others are left out. */
@@ -207,33 +230,10 @@ export async function searchPage(h: ToolHelpers, search: {
   const words = cursorText(search.state, 'w', '^[^]{1,1000}$') ?? search.words;
   const size = cursorNumber(search.state, 'n', search.max, 1, 100);
   let from = cursorNumber(search.state, 'f', 0, 0, 100_000);
-  const files = search.entityType === 'driveItem';
   for (let asked = 1; ; asked++) {
-    // Messages come page after page. Files do not: with a `from` above 0 Microsoft starts at the first file again, and never says that a
-    // page is the last. So files are always asked for from the first one on, and the page is cut out of the answer.
-    const { data } = await graph(h, {
-      method: 'POST',
-      path: graphPath('search', 'query'),
-      json: {
-        requests: [{
-          entityTypes: [search.entityType],
-          query: { queryString: words },
-          from: files ? 0 : from,
-          size: files ? FILES_ASKED.find((asks) => asks >= from + size) ?? MAX_FOUND_FILES : size,
-          ...(search.fields ? { fields: search.fields } : {}),
-        }],
-      },
-      // A question sent by POST: it changes nothing.
-      safe: true,
-      ...(search.errors ? { errors: search.errors } : {}),
-    });
-    const found = data?.value?.[0]?.hitsContainers?.[0];
-    const all: unknown[] = Array.isArray(found?.hits) ? found.hits : [];
-    const hits = files ? all.slice(from, from + size) : all;
-    const end = from + hits.length;
+    const { hits, more } = await searchHits(h, { entityType: 'chatMessage', words, from, size, ...(search.errors ? { errors: search.errors } : {}) });
     const kept = hits.map((hit, index) => ({ hit, at: from + index })).filter(({ hit }) => !search.keep || search.keep(hit));
-    const more = found?.moreResultsAvailable === true || (files && all.length > end);
-    const next = more && hits.length && !(files && end >= MAX_FOUND_FILES) ? end : undefined;
+    const next = more && hits.length ? from + hits.length : undefined;
     if (!kept.length && next !== undefined && asked < SEARCH_PAGES) {
       from = next;
       continue;
@@ -242,11 +242,6 @@ export async function searchPage(h: ToolHelpers, search: {
     return h.page({
       key: search.key,
       items: kept.map(({ hit }) => search.row(hit)),
-      extra: compact({
-        // Of messages, Microsoft may count only those on the page.
-        total: files ? found?.total : undefined,
-        note: files && more && next === undefined ? `A search shows its first ${MAX_FOUND_FILES} files: narrow it with more words, or with a term such as filetype:xlsx.` : undefined,
-      }),
       resumeAt: (index) => cursorAt(kept[index]!.at),
       ...(next !== undefined ? { nextPage: cursorAt(next) } : {}),
     });
@@ -254,7 +249,7 @@ export async function searchPage(h: ToolHelpers, search: {
 }
 
 /** The query string of the next page Graph names, or undefined at the end. */
-function nextQuery(data: any): string | undefined {
+export function nextQuery(data: any): string | undefined {
   const link = data?.['@odata.nextLink'];
   const at = typeof link === 'string' ? link.indexOf('?') : -1;
   return at === -1 ? undefined : (link as string).slice(at + 1).split('#')[0] || undefined;
