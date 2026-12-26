@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `microsoft-365`, `list_files` with `query`, on a connection to the person's own OneDrive alone:
+  - Every file and folder is found by its name, at once. Until now the search was Microsoft's search of one drive and nothing else, and that misses files: with a real account it gave 2 of 12, and nothing of another person's, hours after the search across SharePoint had them all. The names now come from the drive's own list, the last changed first, whatever their marks ("butce" finds "Bütçe.xlsx"). What Microsoft's search finds inside files follows.
+  - The pages give every file once. Microsoft's own pages of that search repeat files and leave others out, so its answer is taken whole, at most 500 files, and the page is cut out of it. `total` says how many were found.
+  - In a OneDrive of more than 2,000 files and folders, the names of the first 2,000 and of those that changed in the last 30 days are looked through, and a note says so.
+  - While Microsoft's search does not answer, as for a new company in its first hours, the names are found all the same.
+- `microsoft-365`, `list_files` with `query`, across SharePoint: a search with more than 100 results no longer gives some files twice and leaves others out. Microsoft puts 500 files in another order than 100, so every page asks for 500. A file that one answer holds twice is shown and counted once.
+
 ## 0.4.2 (2026-12-25)
 
 - `microsoft-365`, `list_files`, after the first file search with a real account (Microsoft switches it on for a new company later than the rest):

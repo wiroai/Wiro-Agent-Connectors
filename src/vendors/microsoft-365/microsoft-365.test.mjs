@@ -244,9 +244,7 @@ test('a cursor reads nothing but its tool\'s own list', async () => {
   assert.equal(fetch.calls.at(-1).path, '/v1.0/me/drive/root/children');
   assert.equal(fetch.calls.at(-1).query.$top, '25');
   await ok('list_files', { cursor: forgedCursor('list_files', { w: 'budget', n: 5000, f: -1 }) });
-  // The least a file search asks for: a page of 5000 would ask for more.
-  assert.deepEqual(fetch.calls.at(-1).json.requests[0].size, 100);
-  assert.deepEqual(fetch.calls.at(-1).json.requests[0].from, 0);
+  assert.deepEqual([fetch.calls.at(-1).json.requests[0].from, fetch.calls.at(-1).json.requests[0].size], [0, 500]);
 
   // One of another tool, or none at all, is refused.
   const before = fetch.calls.length;

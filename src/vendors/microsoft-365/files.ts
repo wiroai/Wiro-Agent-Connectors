@@ -1,7 +1,7 @@
 import { base64UrlEncode, formatNumber, readCapped, ToolFailure, utf8Bytes, type ToolDefinition, type ToolHelpers } from '../../core/index.js';
 import { fitDocument, holdsNoText, MAX_DOCUMENT_BYTES, memorySource, notText, readDocument, SHEET, type ByteSource } from './documents.js';
-import { compact, cursorNumber, cursorText, graph, graphPath, listPage, odataText, queryText, requirePart, searchPage, text } from './graph.js';
-import { htmlToText } from './text.js';
+import { compact, cursorNumber, cursorText, graph, graphPath, listPage, nextQuery, odataText, queryText, requirePart, searchHits, text } from './graph.js';
+import { hasWords, htmlToText } from './text.js';
 
 // Files in OneDrive and SharePoint: finding them, reading them as text,
 // handing them to the host, and saving new ones.
@@ -21,6 +21,16 @@ const TERM = /(?:^|[\s(+-])(?:filetype|fileextension|filename|title|author|creat
  * item's whole answer only: named in $select it is left out without a word.
  */
 const DOWNLOAD_URL = '@microsoft.graph.downloadUrl';
+/** The most files Microsoft's searches give in one answer. */
+const MAX_FOUND = 500;
+/**
+ * How much of the person's own OneDrive a search looks through for names: all of a drive of two thousand items (Microsoft lists a thousand at a
+ * time, in about 2 seconds), of a larger one also what changed in the last days. No further list is asked for after NAME_MS.
+ */
+const NAMES_A_PAGE = 1000;
+const NAME_PAGES = 2;
+const NEW_DAYS = 30;
+const NAME_MS = 12_000;
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 /** Files up to this size are read whole; larger ones in blocks, and only where their words are. */
 const WHOLE_BYTES = 4_000_000;
@@ -95,11 +105,129 @@ function foundItem(item: any): any {
   return item?.listItem?.fields?.isContainer === true ? { ...item, folder: {}, file: undefined, size: undefined } : item;
 }
 
-/** The first page of a search; when it is empty, with what else may be the reason: Microsoft's search lags behind the folders. */
-function firstPage(found: Record<string, unknown>): Record<string, unknown> {
-  return Array.isArray(found['files']) && !found['files'].length
-    ? { ...found, note: 'The search found nothing. It can miss a file for a while after it was added or changed: without query, or with folder_id, list_files shows what is there now.' }
-    : found;
+/** What is searched for, and which of the files found the page shows. */
+interface FileSearch {
+  words: string;
+  from: number;
+  max: number;
+}
+
+/**
+ * A page cut out of all that a search found. Microsoft's own pages of its searches repeat files and leave others out, or never end, so each page
+ * asks for everything again.
+ */
+function pageOf(h: ToolHelpers, { words, from, max }: FileSearch, found: any[], row: (item: any) => Record<string, unknown>, extra: { total: number | undefined; notes: Array<string | false | undefined> }): Record<string, unknown> {
+  const cursorAt = (index: number): string => h.makeCursor({ w: words, n: max, f: index });
+  return h.page({
+    key: 'files',
+    items: found.slice(from, from + max).map(row),
+    extra: compact({ total: extra.total, note: extra.notes.filter(Boolean).join(' ') }),
+    resumeAt: (index) => cursorAt(from + index),
+    ...(from + max < found.length ? { nextPage: cursorAt(from + max) } : {}),
+  });
+}
+
+/** A search across everything the person can open, by relevance. */
+async function searchAll(h: ToolHelpers, search: FileSearch): Promise<Record<string, unknown>> {
+  // Always of one size: another size gives another order.
+  const { hits, total, more } = await searchHits(h, { entityType: 'driveItem', words: search.words, from: 0, size: MAX_FOUND, fields: FOUND });
+  // One answer can give a file twice, and counts it twice.
+  const found = new Map<string, any>();
+  for (const hit of hits) {
+    const id = idOf(hit?.resource) ?? hit?.hitId;
+    if (!found.has(id)) found.set(id, hit);
+  }
+  return pageOf(h, search, [...found.values()], (hit) => compact({ ...trimItem(foundItem(hit?.resource)), summary: typeof hit?.summary === 'string' ? text(htmlToText(hit.summary), 300) : undefined }), {
+    total: total === undefined ? undefined : total - (hits.length - found.size),
+    notes: [
+      more && search.from + search.max >= found.size && `A search shows its first ${found.size} files: narrow it with more words, or with a term such as filetype:xlsx.`,
+      !found.size && 'The search found nothing. It can miss a file for a while after it was added or changed: without query, or with folder_id, list_files shows what is there now.',
+    ],
+  });
+}
+
+/** Whether the name of an item holds the words of a search: all of them, or all on one side of an OR. "*" alone is every name. */
+function nameTest(words: string): (item: any) => boolean {
+  if (/^[\s*]+$/.test(words)) return () => true;
+  const sides = words.split(/\s+OR\s+/)
+    .map((side) => side.replace(/\bAND\b/g, ' ').replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim())
+    .filter(Boolean);
+  return (item) => sides.some((side) => hasWords(side, [item?.name]));
+}
+
+/** The files and folders of the person's own OneDrive, and whether that is all of them: not of a large one, or when Microsoft is slow or fails. */
+async function ownItems(h: ToolHelpers): Promise<{ items: any[]; all: boolean }> {
+  const items = new Map<string, any>();
+  const started = Date.now();
+  /** Reads some pages of the drive's list; true when nothing comes after them. */
+  const read = async (since: string | undefined, pages: number): Promise<boolean> => {
+    let query: string | undefined = queryText({ token: since, $top: NAMES_A_PAGE, $select: `${ROW},root,deleted` });
+    for (let page = 1; query && page <= pages; page++) {
+      if (Date.now() - started > NAME_MS) return false;
+      let data: any;
+      try {
+        ({ data } = await graph(h, { path: `${graphPath('me', 'drive', 'root', 'delta')}?${query}`, errors: NO_ITEM }));
+      } catch (error) {
+        if (!(error instanceof ToolFailure)) throw error;
+        return false;
+      }
+      for (const item of Array.isArray(data?.value) ? data.value : []) {
+        // An item can come twice: its last state counts.
+        if (item?.deleted) items.delete(item.id);
+        else if (typeof item?.id === 'string' && !item.root) items.set(item.id, item);
+      }
+      query = nextQuery(data);
+    }
+    return !query;
+  };
+  const all = await read(undefined, NAME_PAGES);
+  if (!all) await read(new Date(started - NEW_DAYS * 86_400_000).toISOString(), 1);
+  return { items: [...items.values()], all };
+}
+
+/** What Microsoft's search of the person's own OneDrive finds in one answer, whether there is more, and its failure when it does not answer. */
+async function ownHits(h: ToolHelpers, words: string): Promise<{ hits: any[]; more?: boolean; failure?: ToolFailure }> {
+  // The words travel in the query string: in the path Microsoft refuses many characters, such as * and ?.
+  const query = queryText({ '@q': `'${odataText(words)}'`, $top: MAX_FOUND, $select: ROW });
+  try {
+    const { data } = await graph(h, { path: `${graphPath('me', 'drive', 'root')}/search(q=@q)?${query}`, errors: NO_ITEM });
+    return { hits: Array.isArray(data?.value) ? data.value : [], more: nextQuery(data) !== undefined };
+  } catch (error) {
+    if (!(error instanceof ToolFailure)) throw error;
+    return { hits: [], failure: error };
+  }
+}
+
+/**
+ * A search in the person's own OneDrive: first what has the words in its name, the last changed first, then what else Microsoft's search of one
+ * drive finds, by the words inside. That search alone is not enough, and Microsoft no longer works on it: for hours it did not find what lay in
+ * a new company's drives before search was switched on there, and it finds a new file minutes later. The drive's own list has every name at once.
+ */
+async function searchOwn(h: ToolHelpers, search: FileSearch): Promise<Record<string, unknown>> {
+  if (TERM.test(search.words)) {
+    throw new ToolFailure(
+      'This connection covers the person\'s own OneDrive alone, and a search there takes plain words: leave out terms such as filetype: or '
+      + 'LastModifiedTime>. A file\'s ending works as a word (budget xlsx), and every result has its last change.',
+    );
+  }
+  const [{ items, all }, { hits, more, failure }] = await Promise.all([ownItems(h), ownHits(h, search.words)]);
+  const named = items.filter(nameTest(search.words))
+    .sort((a, b) => String(b.lastModifiedDateTime).localeCompare(String(a.lastModifiedDateTime)) || String(a.id).localeCompare(String(b.id)));
+  if (failure && !named.length) throw failure;
+  const found = new Map<string, any>();
+  for (const item of [...named, ...hits]) if (!found.has(item?.id)) found.set(item?.id, item);
+  // Whether Microsoft finds files that are missing here: not when the whole drive is, as with "*".
+  const cut = more && !(all && found.size >= items.length);
+  const first = search.from === 0;
+  return pageOf(h, search, [...found.values()], trimItem, {
+    total: cut ? undefined : found.size,
+    notes: [
+      first && failure && 'Microsoft\'s search did not answer: these have the words in their names, and files with the words only inside them are missing.',
+      first && !all && `Only the names of ${formatNumber(items.length)} files and folders in this OneDrive were looked through. Of the others, this shows what Microsoft's search finds, and it can miss some: a folder shows all that is in it.`,
+      !found.size && all && 'No file or folder in this OneDrive has these words in its name, and Microsoft\'s search found them inside none. It can miss what is inside a file for a while after the file was added or changed.',
+      cut && search.from + search.max >= found.size && `Microsoft's search gives its first ${MAX_FOUND} files: narrow it with more words.`,
+    ],
+  });
 }
 
 /**
@@ -222,7 +350,7 @@ export const fileTools: ToolDefinition[] = [
           pattern: '\\S',
           description:
             'Words to find, e.g. budget 2026. Across SharePoint also terms such as filetype:xlsx, author:"Alex Wilber" or LastModifiedTime>2026-12-01, '
-            + 'e.g. budget filetype:xlsx. A connection to their own OneDrive alone takes plain words, e.g. budget xlsx.',
+            + 'e.g. budget filetype:xlsx. A connection to their own OneDrive alone takes plain words, e.g. budget xlsx, and shows what has them in its name first.',
         },
         folder_id: { ...FOLDER_ID, description: `List this folder instead. ${FOLDER_ID.description}` },
         max_results: { type: 'integer', minimum: 1, maximum: 100, default: 25, description: 'Items per page, 1 to 100 (default 25).' },
@@ -235,23 +363,10 @@ export const fileTools: ToolDefinition[] = [
       if (args.query !== undefined && args.folder_id !== undefined) throw new ToolFailure('Give query or folder_id, not both: a search covers every folder.');
       const state = h.cursor(args.cursor);
       const words = state ? cursorText(state, 'w', '^[^]{1,1000}$') : args.query;
-      if (words !== undefined && reach === 'all') {
-        const found = await searchPage(h, {
-          entityType: 'driveItem',
-          words,
-          max: args.max_results,
-          state,
-          fields: FOUND,
-          key: 'files',
-          row: (hit) => compact({ ...trimItem(foundItem(hit?.resource)), summary: typeof hit?.summary === 'string' ? text(htmlToText(hit.summary), 300) : undefined }),
-        });
-        return state ? found : firstPage(found);
-      }
-      if (words !== undefined && TERM.test(words)) {
-        throw new ToolFailure(
-          'This connection covers the person\'s own OneDrive alone, and a search there takes plain words: leave out terms such as filetype: or '
-          + 'LastModifiedTime>. A file\'s ending works as a word (budget xlsx), and every result has its last change.',
-        );
+      const max = cursorNumber(state, 'n', args.max_results, 1, 100);
+      if (words !== undefined) {
+        const search = { words, from: cursorNumber(state, 'f', 0, 0, 100_000), max };
+        return reach === 'all' ? searchAll(h, search) : searchOwn(h, search);
       }
       let folder = state ? cursorText(state, 'f', ITEM) : args.folder_id;
       if (folder?.startsWith('https://')) {
@@ -260,22 +375,16 @@ export const fileTools: ToolDefinition[] = [
         if (details['kind'] !== 'folder') throw new ToolFailure('That link leads to a file, not to a folder: read it with read_file.');
         folder = String(details['id']);
       }
-      const max = cursorNumber(state, 'n', args.max_results, 1, 100);
-      const own = graphPath('me', 'drive', 'root');
-      const list = await listPage(h, {
-        path: words !== undefined
-          ? `${own}/search(q=@q)`
-          : folder ? itemPath(reach, folder, 'children') : `${own}/children`,
-        // The words travel in the query string: in the path Microsoft refuses many characters, such as * and ?.
-        query: queryText({ '@q': words !== undefined ? `'${odataText(words)}'` : undefined, $top: max, $select: ROW }),
+      return listPage(h, {
+        path: folder ? itemPath(reach, folder, 'children') : graphPath('me', 'drive', 'root', 'children'),
+        query: queryText({ $top: max, $select: ROW }),
         state,
-        keep: { n: max, ...(words !== undefined ? { w: words } : {}), ...(folder ? { f: folder } : {}) },
+        keep: { n: max, ...(folder ? { f: folder } : {}) },
         errors: NO_ITEM,
         key: 'files',
         max,
         row: trimItem,
       });
-      return words === undefined || state ? list : firstPage(list);
     },
   },
   {

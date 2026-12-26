@@ -243,7 +243,6 @@ export const teamsTools: ToolDefinition[] = [
     async run(args: { query: string; max_results: number; cursor?: string }, h) {
       const part = requirePart(h, 'teams');
       return searchPage(h, {
-        entityType: 'chatMessage',
         words: args.query,
         max: args.max_results,
         state: h.cursor(args.cursor),
