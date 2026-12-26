@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.3 (2026-12-25)
 
 - `microsoft-365`, `list_files` with `query`, on a connection to the person's own OneDrive alone:
   - Every file and folder is found by its name, at once. Until now the search was Microsoft's search of one drive and nothing else, and that misses files: with a real account it gave 2 of 12, and nothing of another person's, hours after the search across SharePoint had them all. The names now come from the drive's own list, the last changed first, whatever their marks ("butce" finds "Bütçe.xlsx"). What Microsoft's search finds inside files follows.
