@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `microsoft-365`, `list_files`, after the first file search with a real account (Microsoft switches it on for a new company later than the rest):
+  - The pages of a search across SharePoint give every file once, and they end. With an offset Microsoft starts at the first file again and never says that a page is the last, so the second page repeated the first and the list had no end. Files are now asked for from the first one on, and the page is cut out of the answer. A search ends at its first 500 files, the most Microsoft gives, and says so.
+  - A folder that a search across SharePoint finds has the kind `folder`. Microsoft calls it a file of 0 bytes there.
+  - A search in the person's own OneDrive takes every character. `*`, `?`, `<` and `>` ended with HTTP 400, and `/` and `\` were left out.
+  - A connection to the person's own OneDrive alone refuses terms such as `filetype:xlsx` before anything is sent. Microsoft does not know them there and finds nothing.
+  - A search that finds nothing says that a new or changed file may be missing from it for a while, and how to see it at once.
+
 ## 0.4.1 (2026-12-25)
 
 - `microsoft-365`: the calendar tools no longer take an agent's own UTC for the person's time. An agent nobody told where the person is works in UTC, and it passed that on as `time_zone`: "a meeting at 15:00" was made at 15:00 UTC, which is 18:00 in Istanbul, and a meeting at 10:00 there was told as 07:00.
