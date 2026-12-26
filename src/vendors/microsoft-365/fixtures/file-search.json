@@ -33,6 +33,17 @@
                   "sharepointIds": {
                     "listId": "c61a"
                   }
+                },
+                "file": {
+                  "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                },
+                "listItem": {
+                  "@odata.type": "#microsoft.graph.listItem",
+                  "id": "8b27870e-34b7-4f5b-a8dd-2e61cae1c879",
+                  "fields": {
+                    "size": 20314,
+                    "isContainer": false
+                  }
                 }
               }
             }

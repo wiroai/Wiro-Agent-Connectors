@@ -12,6 +12,10 @@ type Schema = ToolDefinition['inputSchema'];
 const PART = '[A-Za-z0-9!_-]{1,200}';
 const ITEM = `^(${PART}/${PART}|https://\\S{5,2000})$`;
 const ROW = 'id,name,size,webUrl,lastModifiedDateTime,lastModifiedBy,parentReference,file,folder,package,remoteItem';
+/** What a search across SharePoint tells of each hit. By itself it calls a folder a file of 0 bytes: isContainer says which it is. */
+const FOUND = ['id', 'name', 'size', 'webUrl', 'lastModifiedDateTime', 'lastModifiedBy', 'parentReference', 'file', 'isContainer'];
+/** A term of that search, such as filetype:xlsx or LastModifiedTime>2026-12-01. The search of one drive knows none, and finds nothing with it. */
+const TERM = /(?:^|[\s(+-])(?:filetype|fileextension|filename|title|author|createdby|created|modifiedby|lastmodifiedtime|size|path|isdocument)(?::|=|[<>]=?)\S/i;
 /**
  * The address a file's bytes come from: Microsoft signs it for this one file and a short time, and it takes no sign-in. Graph gives it with an
  * item's whole answer only: named in $select it is left out without a word.
@@ -50,7 +54,7 @@ function idOf(item: any): string | undefined {
   return typeof drive === 'string' && typeof item?.id === 'string' ? `${drive}/${item.id}` : typeof item?.webUrl === 'string' ? item.webUrl : undefined;
 }
 
-/** folder, file or notebook; undefined where Microsoft does not say, as in search results. */
+/** folder, file or notebook; undefined where Microsoft does not say. */
 function kindOf(item: any): string | undefined {
   // A OneNote notebook is a folder with a package of its own kind.
   if (item?.package) return 'notebook';
@@ -84,6 +88,18 @@ function trimItem(item: any): Record<string, unknown> {
     modifiedBy: text(target?.lastModifiedBy?.user?.displayName, 100),
     webUrl: target?.webUrl,
   });
+}
+
+/** A hit of a search as the item it is. */
+function foundItem(item: any): any {
+  return item?.listItem?.fields?.isContainer === true ? { ...item, folder: {}, file: undefined, size: undefined } : item;
+}
+
+/** The first page of a search; when it is empty, with what else may be the reason: Microsoft's search lags behind the folders. */
+function firstPage(found: Record<string, unknown>): Record<string, unknown> {
+  return Array.isArray(found['files']) && !found['files'].length
+    ? { ...found, note: 'The search found nothing. It can miss a file for a while after it was added or changed: without query, or with folder_id, list_files shows what is there now.' }
+    : found;
 }
 
 /**
@@ -206,7 +222,7 @@ export const fileTools: ToolDefinition[] = [
           pattern: '\\S',
           description:
             'Words to find, e.g. budget 2026. Across SharePoint also terms such as filetype:xlsx, author:"Alex Wilber" or LastModifiedTime>2026-12-01, '
-            + 'e.g. budget filetype:xlsx.',
+            + 'e.g. budget filetype:xlsx. A connection to their own OneDrive alone takes plain words, e.g. budget xlsx.',
         },
         folder_id: { ...FOLDER_ID, description: `List this folder instead. ${FOLDER_ID.description}` },
         max_results: { type: 'integer', minimum: 1, maximum: 100, default: 25, description: 'Items per page, 1 to 100 (default 25).' },
@@ -220,14 +236,22 @@ export const fileTools: ToolDefinition[] = [
       const state = h.cursor(args.cursor);
       const words = state ? cursorText(state, 'w', '^[^]{1,1000}$') : args.query;
       if (words !== undefined && reach === 'all') {
-        return searchPage(h, {
+        const found = await searchPage(h, {
           entityType: 'driveItem',
           words,
           max: args.max_results,
           state,
+          fields: FOUND,
           key: 'files',
-          row: (hit) => compact({ ...trimItem(hit?.resource), summary: typeof hit?.summary === 'string' ? text(htmlToText(hit.summary), 300) : undefined }),
+          row: (hit) => compact({ ...trimItem(foundItem(hit?.resource)), summary: typeof hit?.summary === 'string' ? text(htmlToText(hit.summary), 300) : undefined }),
         });
+        return state ? found : firstPage(found);
+      }
+      if (words !== undefined && TERM.test(words)) {
+        throw new ToolFailure(
+          'This connection covers the person\'s own OneDrive alone, and a search there takes plain words: leave out terms such as filetype: or '
+          + 'LastModifiedTime>. A file\'s ending works as a word (budget xlsx), and every result has its last change.',
+        );
       }
       let folder = state ? cursorText(state, 'f', ITEM) : args.folder_id;
       if (folder?.startsWith('https://')) {
@@ -238,11 +262,12 @@ export const fileTools: ToolDefinition[] = [
       }
       const max = cursorNumber(state, 'n', args.max_results, 1, 100);
       const own = graphPath('me', 'drive', 'root');
-      return listPage(h, {
+      const list = await listPage(h, {
         path: words !== undefined
-          ? `${own}/search(q='${encodeURIComponent(odataText(words.replace(/[\\/]+/g, ' ')))}')`
+          ? `${own}/search(q=@q)`
           : folder ? itemPath(reach, folder, 'children') : `${own}/children`,
-        query: queryText({ $top: max, $select: ROW }),
+        // The words travel in the query string: in the path Microsoft refuses many characters, such as * and ?.
+        query: queryText({ '@q': words !== undefined ? `'${odataText(words)}'` : undefined, $top: max, $select: ROW }),
         state,
         keep: { n: max, ...(words !== undefined ? { w: words } : {}), ...(folder ? { f: folder } : {}) },
         errors: NO_ITEM,
@@ -250,6 +275,7 @@ export const fileTools: ToolDefinition[] = [
         max,
         row: trimItem,
       });
+      return words === undefined || state ? list : firstPage(list);
     },
   },
   {
